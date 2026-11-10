@@ -44,6 +44,10 @@ extern "C" {
 OPERATE_RET second_uart_init(void);
 void        second_uart_deinit(void);
 
+/* Boot "XAS~". network_up is the connected result; false is the give-up result.
+ * A later connected call may send once more if the offline copy already went out. */
+OPERATE_RET second_uart_send_boot_xas(bool network_up);
+
 OPERATE_RET second_uart_send_data(const uint8_t *data, size_t length);
 OPERATE_RET second_uart_send_data_force(const uint8_t *data, size_t length);
 OPERATE_RET second_uart_send_string(const char *str);

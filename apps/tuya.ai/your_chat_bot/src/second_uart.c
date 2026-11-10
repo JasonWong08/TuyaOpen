@@ -16,6 +16,7 @@
 
 #include "quaddle_robot_bridge.h"
 #include "second_uart.h"
+#include "cute_eye.h"
 
 #if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
 
@@ -24,6 +25,8 @@
 #define SECOND_UART_LAST_MAX 128
 
 static bool   s_initialized;
+static bool   s_boot_xas_online;
+static bool   s_boot_xas_offline;
 static MUTEX_HANDLE s_tx_mutex;
 static THREAD_HANDLE s_rx_thread;
 static char   s_last_cmd[SECOND_UART_LAST_MAX];
@@ -175,6 +178,40 @@ OPERATE_RET second_uart_init(void)
     return OPRT_OK;
 }
 
+OPERATE_RET second_uart_send_boot_xas(bool network_up)
+{
+    OPERATE_RET rt;
+
+    if (network_up) {
+        if (s_boot_xas_online) {
+            return OPRT_OK;
+        }
+    } else if (s_boot_xas_offline || s_boot_xas_online) {
+        return OPRT_OK;
+    }
+
+    if (!s_initialized) {
+        rt = second_uart_init();
+        if (rt != OPRT_OK) {
+            return rt;
+        }
+    }
+
+    rt = second_uart_send_string_force("XAS~");
+    if (rt != OPRT_OK) {
+        PR_ERR("second_uart: boot \"XAS~\" failed");
+        return rt;
+    }
+    if (network_up) {
+        s_boot_xas_online = true;
+        PR_NOTICE("second_uart: sent UART \"XAS~\" after network up");
+    } else {
+        s_boot_xas_offline = true;
+        PR_NOTICE("second_uart: sent UART \"XAS~\" without network");
+    }
+    return OPRT_OK;
+}
+
 void second_uart_deinit(void)
 {
     if (!s_initialized) {
@@ -247,6 +284,9 @@ static OPERATE_RET __second_uart_send_string(const char *str, bool force)
 
     if (!str) {
         return OPRT_INVALID_PARM;
+    }
+    if (cute_eye_take_command(str)) {
+        return OPRT_OK;
     }
 
     n = strlen(str);

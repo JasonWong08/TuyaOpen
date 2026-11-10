@@ -14,6 +14,7 @@
 #include "robot_uart_voice.h"
 #include "quaddle_robot_bridge.h"
 #include "second_uart.h"
+#include "cute_eye.h"
 #include "ai_mode_free.h"
 #include "ai_user_event.h"
 
@@ -148,6 +149,10 @@ static void __robot_uart_voice_send_now(const char *cmd)
 {
     OPERATE_RET rt;
 
+    if (cute_eye_take_command(cmd)) {
+        return;
+    }
+
     if (quaddle_robot_bridge_mouse_exclusive()) {
         PR_NOTICE("robot voice: hold \"%s\" until mouse transform finishes", cmd);
         if (cmd && strcmp(cmd, ROBOT_UART_CMD_LISTEN) == 0) {
@@ -278,6 +283,7 @@ void robot_uart_voice_on_event(const AI_NOTIFY_EVENT_T *event)
 
 void robot_uart_voice_poll(void)
 {
+    cute_eye_poll();
     if (!s_listen_pending || quaddle_robot_bridge_mouse_exclusive()) {
         return;
     }
@@ -1324,8 +1330,9 @@ OPERATE_RET robot_uart_voice_init(void)
     }
 
     tal_cli_cmd_register(s_robot_uart_cli, 1);
+    cute_eye_init();
 
-    PR_NOTICE("robot voice: ASR->UART1 enabled; record/talk cues vetL, velT/veTH/veTS/veTP, vet; CLI: robot_uart [cmd]");
+    PR_NOTICE("robot voice: ASR->UART1 enabled; eye cues drawn locally; CLI: robot_uart [cmd]");
     return OPRT_OK;
 }
 

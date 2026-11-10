@@ -1433,16 +1433,37 @@ void quaddle_robot_bridge_poll(void)
     }
     if (s_pending_robot_user_text_ready) {
         AI_MODE_STATE_E state = ai_mode_get_state();
-        if (state == AI_MODE_STATE_IDLE || state == AI_MODE_STATE_INIT) {
-            char text[ROBOT_USER_TEXT_MAX];
+        bool            boot_greet = strstr(s_pending_robot_user_text, "You just boot up") != NULL;
+        /* Free mode sits in LISTEN after boot, which is when the body sends
+         * the greeting. Keep that sentence instead of dropping it. */
+        bool can_inject = state == AI_MODE_STATE_IDLE || state == AI_MODE_STATE_INIT ||
+                          (boot_greet && state == AI_MODE_STATE_LISTEN);
+
+        if (can_inject) {
+            char        text[ROBOT_USER_TEXT_MAX];
+            OPERATE_RET rt;
 
             strncpy(text, s_pending_robot_user_text, sizeof(text) - 1);
             text[sizeof(text) - 1] = '\0';
             s_pending_robot_user_text[0] = '\0';
             s_pending_robot_user_text_ready = false;
             PR_NOTICE("robot uart: idle passthrough to LLM \"%s\"", text);
-            if (app_chat_bot_inject_user_text(text) != OPRT_OK) {
+            rt = app_chat_bot_inject_user_text(text);
+            if (rt != OPRT_OK) {
                 PR_WARN("robot uart: passthrough send failed \"%s\"", text);
+                if (boot_greet) {
+                    strncpy(s_pending_robot_user_text, text, sizeof(s_pending_robot_user_text) - 1);
+                    s_pending_robot_user_text[sizeof(s_pending_robot_user_text) - 1] = '\0';
+                    s_pending_robot_user_text_ready = true;
+                }
+            }
+        } else if (boot_greet) {
+            static bool s_boot_greet_hold_logged;
+
+            if (!s_boot_greet_hold_logged) {
+                s_boot_greet_hold_logged = true;
+                PR_NOTICE("robot uart: hold boot greeting until chat can speak, state=%s",
+                          ai_get_mode_state_str(state));
             }
         } else {
             PR_NOTICE("robot uart: drop passthrough \"%s\"; chat busy state=%s",

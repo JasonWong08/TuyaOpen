@@ -181,11 +181,19 @@ static const cli_cmd_t sg_app_cli_cmd[] = {
 /* Periodic free-heap log interval (ms) */
 #define PRINTF_FREE_HEAP_TIME      (10 * 1000)
 #define NETWORK_CFG_ALERT_DELAY_MS (1500)
+#if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
+/* Send XAS anyway if the link is still down after this long. */
+#define BOOT_XAS_OFFLINE_WAIT_MS 5000
+#endif
 
 static uint8_t  _need_reset = 0;
 static TIMER_ID sg_printf_heap_tm;
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
 static TIMER_ID sg_network_cfg_alert_tm;
+#endif
+#if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
+static TIMER_ID sg_boot_xas_tm;
+static uint32_t sg_boot_xas_wait_ms;
 #endif
 
 /**
@@ -362,6 +370,53 @@ void app_on_wifi_netcfg(const char *ssid, const char *pswd)
 }
 #endif
 
+#if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
+static bool __boot_xas_link_is_up(void)
+{
+    netmgr_status_e status = NETMGR_LINK_DOWN;
+
+    netmgr_conn_get(NETCONN_AUTO, NETCONN_CMD_STATUS, &status);
+    return status == NETMGR_LINK_UP || status == NETMGR_LINK_UP_SWITH;
+}
+
+static void __boot_xas_on_network_up(void)
+{
+    if (second_uart_send_boot_xas(true) == OPRT_OK && sg_boot_xas_tm) {
+        tal_sw_timer_stop(sg_boot_xas_tm);
+    }
+}
+
+static void __boot_xas_tm_cb(TIMER_ID timer_id, void *arg)
+{
+    (void)timer_id;
+    (void)arg;
+
+    sg_boot_xas_wait_ms += 1000;
+    if (__boot_xas_link_is_up()) {
+        __boot_xas_on_network_up();
+        return;
+    }
+    if (sg_boot_xas_wait_ms >= BOOT_XAS_OFFLINE_WAIT_MS && second_uart_send_boot_xas(false) == OPRT_OK &&
+        sg_boot_xas_tm) {
+        tal_sw_timer_stop(sg_boot_xas_tm);
+    }
+}
+
+static int __boot_xas_link_cb(void *data)
+{
+    netmgr_status_e status;
+
+    if (!data) {
+        return 0;
+    }
+    status = *(netmgr_status_e *)data;
+    if (status == NETMGR_LINK_UP || status == NETMGR_LINK_UP_SWITH) {
+        __boot_xas_on_network_up();
+    }
+    return 0;
+}
+#endif
+
 /**
  * @brief user defined event handler
  *
@@ -408,6 +463,9 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
         PR_INFO("Device MQTT Connected!");
 #if defined(ENABLE_QUADDLE_BLE_HID_CENTRAL) && ENABLE_QUADDLE_BLE_HID_CENTRAL
         quaddle_ble_hid_central_set_wifi_busy(false);
+#endif
+#if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
+        __boot_xas_on_network_up();
 #endif
         tal_event_publish(EVENT_MQTT_CONNECTED, NULL);
 
@@ -742,6 +800,12 @@ void user_main(void)
     type |= NETCONN_WIRED;
 #endif
     netmgr_init(type);
+#if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
+    ret = tal_event_subscribe(EVENT_LINK_STATUS_CHG, "boot_xas", __boot_xas_link_cb, SUBSCRIBE_TYPE_NORMAL);
+    if (ret != OPRT_OK) {
+        PR_ERR("boot XAS link subscribe failed:%d", ret);
+    }
+#endif
 #if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
 #if defined(ENABLE_QUADDLE_BLE_HID_CENTRAL) && ENABLE_QUADDLE_BLE_HID_CENTRAL
     netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_NETCFG_PREPARE, &(netcfg_args_t){.type = NETCFG_TUYA_BLE});
@@ -773,6 +837,19 @@ void user_main(void)
 
     /* Start tuya iot task */
     tuya_iot_start(&ai_client);
+
+#if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
+    /* XAS goes out when the link comes up, or here if it never does. */
+    ret = tal_sw_timer_create(__boot_xas_tm_cb, NULL, &sg_boot_xas_tm);
+    if (ret != OPRT_OK) {
+        PR_ERR("boot XAS timer create failed:%d", ret);
+    } else if (sg_boot_xas_tm) {
+        ret = tal_sw_timer_start(sg_boot_xas_tm, 1000, TAL_TIMER_CYCLE);
+        if (ret != OPRT_OK) {
+            PR_ERR("boot XAS timer start failed:%d", ret);
+        }
+    }
+#endif
 
     tkl_wifi_set_lp_mode(0, 0);
 

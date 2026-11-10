@@ -54,8 +54,22 @@ if("${CONFIG_ENABLE_CHAT_BOT_ROBOT_SECOND_UART}" STREQUAL "y")
         PRIVATE
             ${APP_PATH}/src/second_uart.c
             ${APP_PATH}/src/robot_uart_voice.c
+            ${APP_PATH}/src/cute_eye.c
             ${APP_PATH}/src/ai_mcp_robot_tools.c
             ${APP_PATH}/src/quaddle_robot_bridge.c)
+    # ST7735 flush uses the ESP-IDF SPI and GPIO drivers. The app compile
+    # line does not inherit those component include dirs.
+    target_include_directories(${EXAMPLE_LIB}
+        PRIVATE
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/esp_driver_spi/include
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/esp_driver_gpio/include
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/esp_system/include
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/config/include/freertos
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/config/xtensa/include
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/FreeRTOS-Kernel/portable/xtensa/include
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/FreeRTOS-Kernel/portable/xtensa/include/freertos
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/esp_additions/include
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/heap/include)
 endif()
 
 if(("${CONFIG_ENABLE_QUADDLE_GAMEPAD}" STREQUAL "y") OR ("${CONFIG_ENABLE_QUADDLE_BLE_HID_CENTRAL}" STREQUAL "y"))
