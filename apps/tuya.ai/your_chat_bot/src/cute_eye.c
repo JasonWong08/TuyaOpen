@@ -21,6 +21,9 @@
 #if defined(PLATFORM_ESP32)
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #define CUTE_EYE_PANEL 1
 #else
 #define CUTE_EYE_PANEL 0
@@ -37,6 +40,11 @@
 #define CUTE_EYE_PIN_RST  46
 #define CUTE_EYE_PIN_BL   6
 #define CUTE_EYE_Y_GAP    24
+/* Speaker tasks sit at FreeRTOS priority 4. Draw below them.
+ * The SPI ISR belongs to the core that opened the bus, so stay on core 0. */
+#define CUTE_EYE_FRAME_MS  50
+#define CUTE_EYE_TASK_PRIO 2
+#define CUTE_EYE_TASK_CORE 0
 
 #define ST7735_SWRESET 0x01
 #define ST7735_SLPOUT  0x11
@@ -66,15 +74,32 @@ static uint16_t        *s_fb;
 static int              s_fb_w;
 static int              s_fb_h;
 static bool             s_ready;
+static MUTEX_HANDLE     s_draw_mu;
 #if CUTE_EYE_PANEL
 static bool                s_panel_ready;
 static bool                s_panel_tried;
+static bool                s_anim_on;
+static volatile uint32_t   s_draw_ms;
 static spi_device_handle_t s_spi;
 #endif
 
 static uint32_t cute_eye_now(void)
 {
     return (uint32_t)tal_system_get_millisecond();
+}
+
+static void cute_eye_lock(void)
+{
+    if (s_draw_mu) {
+        tal_mutex_lock(s_draw_mu);
+    }
+}
+
+static void cute_eye_unlock(void)
+{
+    if (s_draw_mu) {
+        tal_mutex_unlock(s_draw_mu);
+    }
 }
 
 #if CUTE_EYE_PANEL
@@ -99,7 +124,8 @@ static void cute_eye_spi_bytes(const void *data, int nbytes)
     memset(&tx, 0, sizeof(tx));
     tx.length    = (size_t)nbytes * 8;
     tx.tx_buffer = data;
-    spi_device_polling_transmit(s_spi, &tx);
+    /* Queue the transfer and wait. Polling spins and stalls the other core's SPI ISR. */
+    (void)spi_device_transmit(s_spi, &tx);
 }
 
 static void cute_eye_cmd(uint8_t cmd)
@@ -266,6 +292,67 @@ static void cute_eye_flush(void)
 #endif
 }
 
+static void cute_eye_render(void)
+{
+    if (!s_ready || !s_fb) {
+        return;
+    }
+    cute_eye_lock();
+    cute_eye_state_step(&s_eye, cute_eye_now());
+    cute_eye_draw_frame(s_fb, s_fb_w, s_fb_h, &s_eye);
+    cute_eye_flush();
+    cute_eye_unlock();
+}
+
+#if CUTE_EYE_PANEL
+static void cute_eye_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        cute_eye_render();
+        s_draw_ms = cute_eye_now();
+        vTaskDelay(pdMS_TO_TICKS(CUTE_EYE_FRAME_MS));
+    }
+}
+
+static void cute_eye_anim_start(void)
+{
+    BaseType_t ok;
+
+    if (s_anim_on) {
+        return;
+    }
+    if (!s_draw_mu && tal_mutex_create_init(&s_draw_mu) != OPRT_OK) {
+        PR_ERR("cute eye: mutex failed");
+        return;
+    }
+    ok = xTaskCreatePinnedToCore(cute_eye_task, "cute_eye", 8192, NULL, CUTE_EYE_TASK_PRIO, NULL, CUTE_EYE_TASK_CORE);
+    if (ok != pdPASS) {
+        PR_ERR("cute eye: anim task failed");
+        return;
+    }
+    s_anim_on = true;
+    PR_NOTICE("cute eye: drawing on core %d every %d ms", CUTE_EYE_TASK_CORE, CUTE_EYE_FRAME_MS);
+}
+#endif
+
+void cute_eye_set_round(bool on)
+{
+    cute_eye_lock();
+    s_eye.round_eyes = on;
+    cute_eye_unlock();
+}
+
+bool cute_eye_is_round(void)
+{
+    bool on;
+
+    cute_eye_lock();
+    on = s_eye.round_eyes;
+    cute_eye_unlock();
+    return on;
+}
+
 void cute_eye_init(void)
 {
     if (s_ready) {
@@ -289,6 +376,7 @@ void cute_eye_init(void)
             PR_WARN("cute eye: panel init failed, face stays in memory");
         }
     }
+    cute_eye_anim_start();
 #else
     PR_NOTICE("cute eye: local face ready (%dx%d)", s_fb_w, s_fb_h);
 #endif
@@ -296,40 +384,130 @@ void cute_eye_init(void)
 
 void cute_eye_poll(void)
 {
+    uint32_t now;
+
     if (!s_ready) {
         cute_eye_init();
     }
-    if (!s_ready || !s_fb) {
+    now = cute_eye_now();
+#if CUTE_EYE_PANEL
+    /* The anim task owns the panel while it keeps painting. If it stalls, draw here. */
+    if (s_anim_on && s_draw_ms != 0 && (uint32_t)(now - s_draw_ms) < 200u) {
         return;
     }
-    cute_eye_state_step(&s_eye, cute_eye_now());
-    cute_eye_draw_frame(s_fb, s_fb_w, s_fb_h, &s_eye);
-    cute_eye_flush();
+    {
+        static uint32_t s_poll_ms;
+
+        if (s_poll_ms != 0 && (uint32_t)(now - s_poll_ms) < CUTE_EYE_FRAME_MS) {
+            return;
+        }
+        s_poll_ms = now;
+    }
+#endif
+    cute_eye_render();
 }
 
-bool cute_eye_take_command(const char *cmd)
+static int __cute_eye_apply(const char *cmd)
 {
     char     tok[16];
     uint32_t now;
 
     cute_eye_copy_token(cmd, tok, sizeof(tok));
+    if (tok[0] == '\0') {
+        return 0;
+    }
     if (!s_ready) {
         cute_eye_init();
     }
     now = cute_eye_now();
+    cute_eye_lock();
     if (cute_eye_is_color_token(tok)) {
         cute_eye_state_apply_token(&s_eye, tok, now);
-        PR_NOTICE("cute eye: local color \"%s\" (still sent for the body ack)", tok);
-        return false;
+        cute_eye_unlock();
+        return 2;
     }
     if (!cute_eye_is_expression_token(tok)) {
-        return false;
+        cute_eye_unlock();
+        return 0;
     }
     cute_eye_state_apply_token(&s_eye, tok, now);
+#if CUTE_EYE_PANEL
+    if (!s_anim_on) {
+        cute_eye_unlock();
+        cute_eye_render();
+        return 1;
+    }
+#else
     if (s_ready && s_fb) {
+        cute_eye_state_step(&s_eye, now);
         cute_eye_draw_frame(s_fb, s_fb_w, s_fb_h, &s_eye);
         cute_eye_flush();
     }
-    PR_NOTICE("cute eye: local \"%s\"", tok);
+#endif
+    cute_eye_unlock();
+    return 1;
+}
+
+/* Body draws the face until we send XAS. XAs hands drawing back to the body. */
+static bool s_upper_owns_face = false;
+
+void cute_eye_note_sent_line(const char *str)
+{
+    const char *p;
+
+    if (!str) {
+        return;
+    }
+    p = str;
+    while (*p) {
+        if ((*p == 'X' || *p == 'x') && (p[1] == 'A' || p[1] == 'a')) {
+            p += 2;
+            while (*p && *p != '~' && *p != '\n' && *p != '\r' && *p != ' ') {
+                if (*p == 'S') {
+                    s_upper_owns_face = true;
+                } else if (*p == 's') {
+                    s_upper_owns_face = false;
+                }
+                p++;
+            }
+            continue;
+        }
+        p++;
+    }
+}
+
+bool cute_eye_upper_owns_face(void)
+{
+    return s_upper_owns_face;
+}
+
+bool cute_eye_take_command(const char *cmd)
+{
+    int kind = __cute_eye_apply(cmd);
+
+    if (kind == 2) {
+        PR_NOTICE("cute eye: local color \"%s\" (still sent for the body ack)", cmd);
+        return false;
+    }
+    if (kind == 1) {
+        /* The all-in-one plays these. XAS keeps them on this board. */
+        if (!s_upper_owns_face) {
+            PR_NOTICE("cute eye: send expression \"%s\" to the body", cmd);
+            return false;
+        }
+        PR_NOTICE("cute eye: local \"%s\"", cmd);
+        return true;
+    }
+    return false;
+}
+
+bool cute_eye_accept_line(const char *cmd)
+{
+    int kind = __cute_eye_apply(cmd);
+
+    if (kind == 0) {
+        return false;
+    }
+    PR_NOTICE("cute eye: \"%s\"", cmd);
     return true;
 }

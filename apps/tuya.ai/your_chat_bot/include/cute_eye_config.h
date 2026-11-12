@@ -1,15 +1,17 @@
 /**
  * @file cute_eye_config.h
- * @brief Eye style switch, same meaning as OpenCatEsp32S3.ino.
+ * @brief Eye style defaults, same meaning as OpenCatEsp32S3.ino.
  *
- * Leave CUTE commented for the original rounded trapezoid eyes.
- * Define CUTE for the round cartoon eyes.
+ * CUTE_EYE_ROUND_DEFAULT is only the boot value. cute_eye_set_round()
+ * switches round eyes and rounded trapezoids while the program is running.
  */
 #ifndef CUTE_EYE_CONFIG_H
 #define CUTE_EYE_CONFIG_H
 
-/* Round cartoon eyes. Comment this out for rounded trapezoids. */
-#define CUTE
+/* 1: round cartoon eyes at boot. 0: rounded trapezoids at boot. */
+#ifndef CUTE_EYE_ROUND_DEFAULT
+#define CUTE_EYE_ROUND_DEFAULT 1
+#endif
 
 /* The right side of the glass sits over circuitry, so the face is placed
  * this many pixels to the right. Used by both CUTE and classic eyes.

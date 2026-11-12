@@ -2,7 +2,7 @@
  * @file cute_eye_draw.h
  * @brief Local eyes painted into an RGB565 buffer. The talking mouth is not drawn.
  *
- * CUTE (cute_eye_config.h) selects round cartoon eyes. Without it, the eyes are
+ * round_eyes selects round cartoon eyes. When it is off, the eyes are
  * the original rounded trapezoids from eyeStyleClassic.h. Layout is the 160x80
  * face, then scaled with the buffer.
  */
@@ -69,7 +69,6 @@ static inline int cute_eye_scaled(int px, float g)
     return v;
 }
 
-#ifdef CUTE
 static inline void cute_eye_fill_ellipse(uint16_t *fb, int w, int h, int cx, int cy, int rx, int ry, uint16_t color)
 {
     int y;
@@ -403,7 +402,6 @@ static inline void cute_eye_draw_round(uint16_t *fb, int w, int h, const CUTE_EY
         }
     }
 }
-#endif /* CUTE */
 
 static inline void cute_eye_apply_blink_y(const CUTE_EYE_STATE_T *s, int *y, int center_y)
 {
@@ -416,7 +414,6 @@ static inline void cute_eye_apply_blink_y(const CUTE_EYE_STATE_T *s, int *y, int
     *y       = (int)((float)(*y) + ((float)closed_y - (float)(*y)) * s->blink_t + 0.5f);
 }
 
-#ifdef CUTE
 static inline void cute_eye_soften(const CUTE_EYE_STATE_T *s, int *top_l, int bot_l, int *top_r, int bot_r)
 {
     int h_l = bot_l - *top_l;
@@ -441,7 +438,6 @@ static inline void cute_eye_soften(const CUTE_EYE_STATE_T *s, int *top_l, int bo
     *top_l = bot_l - h_l;
     *top_r = bot_r - h_r;
 }
-#endif /* CUTE */
 
 static inline void cute_eye_draw_mouth(uint16_t *fb, int w, int h, const CUTE_EYE_STATE_T *s, float g, int left, int right)
 {
@@ -455,7 +451,6 @@ static inline void cute_eye_draw_mouth(uint16_t *fb, int w, int h, const CUTE_EY
     (void)right;
 }
 
-#ifndef CUTE
 #define CUTE_EYE_CORNER_R     7
 #define CUTE_EYE_BORDER       3
 #define CUTE_EYE_BORDER_LISTEN 6
@@ -1008,7 +1003,6 @@ static inline void cute_eye_draw_classic(uint16_t *fb, int w, int h, const CUTE_
     cute_eye_paint_quad(fb, w, h, s, right_vx, right_vy, fill, border, g);
     (void)h;
 }
-#endif /* !CUTE */
 
 static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EYE_STATE_T *s)
 {
@@ -1083,71 +1077,62 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
 
     base_w  = cute_eye_scaled(35, g);
     base_h  = cute_eye_scaled(37, g);
-#ifdef CUTE
     /* A little larger. The inner gap stays at pupil_w. */
     base_w = base_w * 6 / 5;
     base_h = base_h * 6 / 5;
-    /* Opening tall enough for a circle whose rim meets the screen edge. */
-    base_h = base_h * 5 / 4;
-#else
-    /* Grow each eye by 1/5. The gap is widened separately below. */
-    base_w = base_w * 6 / 5;
-    base_h = base_h * 6 / 5;
-    if (s->happy) {
+    if (s->round_eyes) {
+        /* Opening tall enough for a circle whose rim meets the screen edge. */
+        base_h = base_h * 5 / 4;
+    } else if (s->happy) {
         base_w = base_w * 6 / 5;
     }
-#endif
     pupil_w = cute_eye_scaled(20, g) * 5 / 4;
     /* Wider inner gap for both styles. Eye width is unchanged. */
     pupil_w = pupil_w * 4 / 3;
-    /* Classic sockets slide with gaze. CUTE sockets stay put. */
+    /* Classic sockets slide with gaze. Round sockets stay put. */
     offset_x = 0;
     offset_y = 0;
-#ifndef CUTE
-    offset_x = (int)((float)base_w / 2.5f * look_x);
-    offset_y = (int)((float)base_w / 2.5f * look_y);
-#endif
+    if (!s->round_eyes) {
+        offset_x = (int)((float)base_w / 2.5f * look_x);
+        offset_y = (int)((float)base_w / 2.5f * look_y);
+    }
     eye_h_scale = 1.0f;
-#ifndef CUTE
-    {
+    if (!s->round_eyes) {
         float pitch = fabsf(look_y * 45.0f);
 
         if (pitch > 20.0f) {
             pitch = 20.0f;
         }
         eye_h_scale = 1.0f + 0.2f * (1.0f - pitch / 20.0f);
+        typ_h       = (int)((float)base_h * eye_h_scale * 0.8f + 0.5f);
+    } else {
+        typ_h = (int)((float)base_h * 0.8f * 1.1f + 0.5f);
     }
-    typ_h = (int)((float)base_h * eye_h_scale * 0.8f + 0.5f);
-#else
-    typ_h = (int)((float)base_h * 0.8f * 1.1f + 0.5f);
-    (void)eye_h_scale;
-#endif
-#ifdef CUTE
-    /* Another 5px below the centered pair. */
-    bottom_y = h / 2 + typ_h / 2 + offset_y + cute_eye_scaled(5, g);
-#else
-    bottom_y = h / 2 + typ_h / 2 + offset_y - cute_eye_scaled(5, g);
-#endif
+    if (s->round_eyes) {
+        /* Another 5px below the centered pair. */
+        bottom_y = h / 2 + typ_h / 2 + offset_y + cute_eye_scaled(5, g);
+    } else {
+        bottom_y = h / 2 + typ_h / 2 + offset_y - cute_eye_scaled(5, g);
+    }
     if (bottom_y > h) {
         bottom_y = h;
     }
 
-#ifdef CUTE
-    /* Both sockets keep the same rest size. Gaze moves only the pupil. */
-    cute_rest    = 0.8f * 1.1f;
-    left_scale   = cute_rest;
-    right_scale  = cute_rest;
-    left_height  = (int)((float)base_h * left_scale);
-    right_height = (int)((float)base_h * right_scale);
     (void)grow;
-#else
-    left_scale   = 0.8f - 0.2f * look_x;
-    right_scale  = 0.8f + 0.2f * look_x;
-    left_height  = (int)((float)base_h * eye_h_scale * left_scale);
-    right_height = (int)((float)base_h * eye_h_scale * right_scale);
-    (void)cute_rest;
-    (void)grow;
-#endif
+    if (s->round_eyes) {
+        /* Both sockets keep the same rest size. Gaze moves only the pupil. */
+        cute_rest    = 0.8f * 1.1f;
+        left_scale   = cute_rest;
+        right_scale  = cute_rest;
+        left_height  = (int)((float)base_h * left_scale);
+        right_height = (int)((float)base_h * right_scale);
+    } else {
+        cute_rest    = 0.0f;
+        left_scale   = 0.8f - 0.2f * look_x;
+        right_scale  = 0.8f + 0.2f * look_x;
+        left_height  = (int)((float)base_h * eye_h_scale * left_scale);
+        right_height = (int)((float)base_h * eye_h_scale * right_scale);
+    }
     if (left_height < cute_eye_scaled(12, g)) {
         left_height = cute_eye_scaled(12, g);
     }
@@ -1209,15 +1194,11 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
     right_top = bottom_y - right_height;
     top_most  = (left_top < right_top) ? left_top : right_top;
     center_y  = (top_most + bottom_y) / 2;
-#ifdef CUTE
-    if (s->blink_t > 0.0f) {
+    if (s->round_eyes && s->blink_t > 0.0f) {
         cute_eye_apply_blink_y(s, &left_top, center_y);
         cute_eye_apply_blink_y(s, &right_top, center_y);
         cute_eye_apply_blink_y(s, &bottom_y, center_y);
     }
-#else
-    (void)center_y;
-#endif
     if (left_x < 0) {
         left_x = 0;
     }
@@ -1225,49 +1206,34 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
         right_x = w;
     }
 
-#ifdef CUTE
-    gap   = pupil_w;
-    if (gap < 4) {
-        gap = 4;
-    }
-    eye_w = (right_x - left_x - gap) / 2;
-    /* 2px closer to the middle than the old outward nudge of 4. */
-    sep   = cute_eye_scaled(2, g);
-    top_l = left_top;
-    top_r = right_top;
-    bot_l = bottom_y;
-    bot_r = bottom_y;
-    cute_eye_soften(s, &top_l, bot_l, &top_r, bot_r);
-    if (eye_w < 8) {
-        cute_eye_draw_round(fb, w, h, s, left_x, right_x, top_most, bottom_y, look_x, look_y,
-                            cute_eye_iris_color(s->color));
+    if (s->round_eyes) {
+        gap   = pupil_w;
+        if (gap < 4) {
+            gap = 4;
+        }
+        eye_w = (right_x - left_x - gap) / 2;
+        /* 2px closer to the middle than the old outward nudge of 4. */
+        sep   = cute_eye_scaled(2, g);
+        top_l = left_top;
+        top_r = right_top;
+        bot_l = bottom_y;
+        bot_r = bottom_y;
+        cute_eye_soften(s, &top_l, bot_l, &top_r, bot_r);
+        if (eye_w < 8) {
+            cute_eye_draw_round(fb, w, h, s, left_x, right_x, top_most, bottom_y, look_x, look_y,
+                                cute_eye_iris_color(s->color));
+        } else {
+            lx0  = left_x - sep;
+            lx1  = left_x + eye_w - sep;
+            rx0  = right_x - eye_w + sep;
+            rx1  = right_x + sep;
+            iris = cute_eye_iris_color(s->color);
+            cute_eye_draw_round(fb, w, h, s, lx0, lx1, top_l, bot_l, look_x, look_y, iris);
+            cute_eye_draw_round(fb, w, h, s, rx0, rx1, top_r, bot_r, look_x, look_y, iris);
+        }
     } else {
-        lx0 = left_x - sep;
-        lx1 = left_x + eye_w - sep;
-        rx0 = right_x - eye_w + sep;
-        rx1 = right_x + sep;
-        iris = cute_eye_iris_color(s->color);
-        cute_eye_draw_round(fb, w, h, s, lx0, lx1, top_l, bot_l, look_x, look_y, iris);
-        cute_eye_draw_round(fb, w, h, s, rx0, rx1, top_r, bot_r, look_x, look_y, iris);
+        cute_eye_draw_classic(fb, w, h, s, g, base_w, pupil_w, offset_x, bottom_y, left_height, right_height);
     }
-#else
-    (void)top_most;
-    (void)gap;
-    (void)eye_w;
-    (void)sep;
-    (void)top_l;
-    (void)top_r;
-    (void)bot_l;
-    (void)bot_r;
-    (void)lx0;
-    (void)lx1;
-    (void)rx0;
-    (void)rx1;
-    (void)iris;
-    (void)left_top;
-    (void)right_top;
-    cute_eye_draw_classic(fb, w, h, s, g, base_w, pupil_w, offset_x, bottom_y, left_height, right_height);
-#endif
     cute_eye_draw_mouth(fb, w, h, s, g, left_x, right_x);
 #if CUTE_EYE_VIEW_CENTER_LINE
     {

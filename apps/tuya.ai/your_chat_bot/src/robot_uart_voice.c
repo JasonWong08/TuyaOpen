@@ -170,6 +170,15 @@ static void __robot_uart_voice_send_now(const char *cmd)
     PR_NOTICE("robot voice: sent UART \"%s\"", cmd);
 }
 
+/* Body mouth only. After XAS the upper board owns the face and draws no mouth. */
+static void __robot_uart_voice_send_body_mouth(const char *cmd)
+{
+    if (cute_eye_upper_owns_face()) {
+        return;
+    }
+    __robot_uart_voice_send_now(cmd);
+}
+
 void ai_app_on_record_start(void)
 {
     /* vetL already ends talk on the MCU. Ignore a later PLAY_END so it
@@ -187,12 +196,17 @@ void ai_app_on_free_mode_exit(void)
 {
     /* The free-mode state handler runs before the app event callback. Clear
      * this flag so the same PLAY_END does not overwrite ved with vet. */
+    const bool was_talking = s_expect_vet || s_talking;
+
     s_expect_vet = false;
     s_talking = false;
     s_applied_mood = ROBOT_EYE_MOOD_NONE;
     s_stance_sent = false;
     __robot_uart_voice_reset_reply_mood();
     quaddle_robot_bridge_release_ai_body_hold();
+    if (was_talking) {
+        __robot_uart_voice_send_body_mouth(ROBOT_UART_CMD_TALK_ANIM_STOP);
+    }
     __robot_uart_voice_send_now(ROBOT_UART_CMD_EFFECT_END);
 }
 
@@ -245,6 +259,9 @@ void robot_uart_voice_on_event(const AI_NOTIFY_EVENT_T *event)
         __robot_uart_voice_on_emotion((const AI_NOTIFY_EMO_T *)event->data);
         break;
     case AI_USER_EVT_CHAT_BREAK:
+        if (s_talking || s_expect_vet) {
+            __robot_uart_voice_send_body_mouth(ROBOT_UART_CMD_TALK_ANIM_STOP);
+        }
         s_text_inject_active = false;
         s_talking = false;
         s_stance_sent = false;
@@ -260,6 +277,7 @@ void robot_uart_voice_on_event(const AI_NOTIFY_EVENT_T *event)
         } else {
             __robot_uart_voice_send_talk_with_mood();
             __robot_uart_voice_queue_reply_stance();
+            __robot_uart_voice_send_body_mouth(ROBOT_UART_CMD_TALK_ANIM_START);
         }
         quaddle_robot_bridge_release_ai_body_hold();
         break;
@@ -270,6 +288,7 @@ void robot_uart_voice_on_event(const AI_NOTIFY_EVENT_T *event)
             s_expect_vet = false;
             if (!quaddle_robot_bridge_has_deferred_mouse_transform()) {
                 __robot_uart_voice_send_now(ROBOT_UART_CMD_TALK_END);
+                __robot_uart_voice_send_body_mouth(ROBOT_UART_CMD_TALK_ANIM_STOP);
             } else {
                 PR_NOTICE("robot voice: skip vet before mouse transform");
             }
@@ -1302,6 +1321,18 @@ void ai_app_filter_nlg_text(char *text, bool eof)
         s_eye_color_tts_suppressed = false;
         s_eye_color_pending_cmd[0] = '\0';
     }
+}
+
+int tal_cli_unknown_command(int argc, char **argv)
+{
+    if (argc < 1 || !argv || !argv[0]) {
+        return OPRT_NOT_FOUND;
+    }
+    if (!cute_eye_accept_line(argv[0])) {
+        return OPRT_NOT_FOUND;
+    }
+    tal_cli_echo("ok\r\n");
+    return OPRT_OK;
 }
 
 static void __cli_robot_uart_cmd(int argc, char *argv[])

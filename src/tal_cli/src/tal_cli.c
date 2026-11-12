@@ -485,6 +485,13 @@ __exit:
     return OPRT_OK;
 }
 
+__attribute__((weak)) int tal_cli_unknown_command(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return OPRT_NOT_FOUND;
+}
+
 static int cli_cmd_exec(int argc, char **argv)
 {
     cli_cmd_t *cmd;
@@ -514,6 +521,9 @@ static void cli_enter_key(cli_t *cli)
     cli_parse_buffer(cli->buffer, &cli->argc, cli->argv);
     cli_out_put(cli->port_id, "\r\n", 2);
     result = cli_cmd_exec(cli->argc, cli->argv);
+    if (OPRT_OK != result) {
+        result = tal_cli_unknown_command(cli->argc, cli->argv);
+    }
     if (OPRT_OK != result) {
         cli_print_string(cli, "No command or file name");
     }

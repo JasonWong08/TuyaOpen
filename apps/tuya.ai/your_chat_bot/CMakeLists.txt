@@ -66,6 +66,7 @@ if("${CONFIG_ENABLE_CHAT_BOT_ROBOT_SECOND_UART}" STREQUAL "y")
             ${APP_PATH}/../../../platform/ESP32/esp-idf/components/esp_system/include
             ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/config/include/freertos
             ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/config/xtensa/include
+            ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/FreeRTOS-Kernel/include
             ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/FreeRTOS-Kernel/portable/xtensa/include
             ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/FreeRTOS-Kernel/portable/xtensa/include/freertos
             ${APP_PATH}/../../../platform/ESP32/esp-idf/components/freertos/esp_additions/include

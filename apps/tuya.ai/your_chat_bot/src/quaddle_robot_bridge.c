@@ -14,6 +14,7 @@
 #include "quaddle_robot_bridge.h"
 #include "robot_uart_voice.h"
 #include "second_uart.h"
+#include "cute_eye.h"
 #include "app_chat_bot.h"
 #include "ai_manage_mode.h"
 #include "tuya_config.h"
@@ -1979,6 +1980,8 @@ void quaddle_robot_bridge_handle_robot_rx(char ch)
             if (s_robot_rx_line[0] == '?' && s_robot_rx_line[1] == '\0') {
                 PR_NOTICE("robot uart: ? firmware %s", APP_FIRMWARE_DATE);
                 (void)second_uart_send_string_force(APP_FIRMWARE_DATE);
+            } else if (cute_eye_accept_line(s_robot_rx_line)) {
+                PR_NOTICE("robot uart: eye command \"%s\"", s_robot_rx_line);
             } else if (robot_rx_parse_user_text(s_robot_rx_line, text, sizeof(text))) {
                 strncpy(s_pending_robot_user_text, text, sizeof(s_pending_robot_user_text) - 1);
                 s_pending_robot_user_text[sizeof(s_pending_robot_user_text) - 1] = '\0';

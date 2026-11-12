@@ -82,6 +82,12 @@ int tal_cli_init_with_uart(uint8_t uart_num);
  */
 void tal_cli_echo(char *string);
 
+/**
+ * Called when a typed line matches no registered command.
+ * Return OPRT_OK when the line was handled.
+ */
+int tal_cli_unknown_command(int argc, char **argv);
+
 #ifdef __cplusplus
 }
 #endif

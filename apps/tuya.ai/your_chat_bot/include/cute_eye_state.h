@@ -4,6 +4,7 @@
  *
  * Tokens match OpenCat view commands: vT / vt talk, vH / vh happy, ve* stacks,
  * vL listen, vP squint, vS sad, vR sleep, vb blink, vd reset, vc* iris color.
+ * vU selects round eyes and vu selects rounded trapezoids.
  */
 #ifndef CUTE_EYE_STATE_H
 #define CUTE_EYE_STATE_H
@@ -12,6 +13,12 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+
+#include "cute_eye_config.h"
+
+#ifndef CUTE_EYE_ROUND_DEFAULT
+#define CUTE_EYE_ROUND_DEFAULT 1
+#endif
 
 #define CUTE_EYE_BLINK_IDLE    0
 #define CUTE_EYE_BLINK_CLOSING 1
@@ -81,6 +88,7 @@ typedef struct {
     uint8_t  blink_remain;
 
     char color;
+    bool round_eyes;
 } CUTE_EYE_STATE_T;
 
 static inline int cute_eye_rand(int span)
@@ -112,14 +120,17 @@ static inline void cute_eye_state_init(CUTE_EYE_STATE_T *s)
     s->talk_target = 1.0f;
     s->talk_speed  = 0.05f;
     s->color       = 'b';
+    s->round_eyes  = CUTE_EYE_ROUND_DEFAULT ? true : false;
 }
 
 static inline void cute_eye_state_reset_fx(CUTE_EYE_STATE_T *s)
 {
-    char color = s->color;
+    char color      = s->color;
+    bool round_eyes = s->round_eyes;
 
     cute_eye_state_init(s);
-    s->color = color;
+    s->color      = color;
+    s->round_eyes = round_eyes;
 }
 
 static inline void cute_eye_state_set_mood(CUTE_EYE_STATE_T *s, int which, bool on)
@@ -170,6 +181,8 @@ static inline bool cute_eye_subtoken(char c)
     case 'b':
     case 'd':
     case 'e':
+    case 'U':
+    case 'u':
         return true;
     default:
         return false;
@@ -277,6 +290,10 @@ static inline void cute_eye_state_apply_sub(CUTE_EYE_STATE_T *s, char c, uint32_
         s->blink_phase    = CUTE_EYE_BLINK_CLOSING;
         s->blink_phase_ms = now_ms;
         s->blink_t        = 0.0f;
+    } else if (c == 'U') {
+        s->round_eyes = true;
+    } else if (c == 'u') {
+        s->round_eyes = false;
     }
 }
 
