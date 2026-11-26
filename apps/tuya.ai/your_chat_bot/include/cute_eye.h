@@ -34,7 +34,14 @@ void cute_eye_note_sent_line(const char *str);
 /**
  * Incoming eye token from the second UART or the local serial port.
  * Returns true when the line was an eye command and has been applied.
+ * Also accepts ASCII "Jr <hx> <ry>" gaze from the body (gamepad / App).
  */
 bool cute_eye_accept_line(const char *cmd);
+
+/**
+ * Apply a body-forwarded Jr right-stick gaze. hx/ry are int8 stick units
+ * (-125..125). Near-zero releases external gaze so idle saccades resume.
+ */
+void cute_eye_set_jr_gaze(int hx, int ry);
 
 #endif /* CUTE_EYE_H */

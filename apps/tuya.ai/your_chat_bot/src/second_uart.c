@@ -53,8 +53,9 @@ static void __second_uart_rx_task(void *args)
 static void __second_uart_start_rx_task(void)
 {
     OPERATE_RET rt;
+    /* FreeRTOS 3, above the cute_eye painter (2), so Jr lines land during a frame. */
     THREAD_CFG_T cfg = {
-        .priority   = THREAD_PRIO_5,
+        .priority   = THREAD_PRIO_2,
         .stackDepth = 2048,
         .thrdname   = "robot_uart_rx",
     };

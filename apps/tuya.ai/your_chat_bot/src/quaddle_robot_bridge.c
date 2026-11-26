@@ -2056,7 +2056,10 @@ void quaddle_robot_bridge_handle_robot_rx(char ch)
                 PR_NOTICE("robot uart: ? firmware %s", APP_FIRMWARE_DATE);
                 (void)second_uart_send_string_force(APP_FIRMWARE_DATE);
             } else if (cute_eye_accept_line(s_robot_rx_line)) {
-                PR_NOTICE("robot uart: eye command \"%s\"", s_robot_rx_line);
+                /* Jr gaze is high-rate; expression tokens stay in cute_eye log. */
+                if (!(s_robot_rx_line[0] == 'J' && s_robot_rx_line[1] == 'r')) {
+                    PR_NOTICE("robot uart: eye command \"%s\"", s_robot_rx_line);
+                }
             } else if (robot_rx_parse_user_text(s_robot_rx_line, text, sizeof(text))) {
                 strncpy(s_pending_robot_user_text, text, sizeof(s_pending_robot_user_text) - 1);
                 s_pending_robot_user_text[sizeof(s_pending_robot_user_text) - 1] = '\0';

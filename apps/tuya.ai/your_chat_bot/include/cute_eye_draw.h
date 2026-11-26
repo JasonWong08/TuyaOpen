@@ -24,6 +24,7 @@
 /* Layout x is inside the shifted view. Pixels are stored on the full panel stride. */
 static int s_cute_eye_origin_x;
 static int s_cute_eye_stride;
+static uint32_t s_cute_eye_now_ms;
 
 static inline void cute_eye_px(uint16_t *fb, int w, int h, int x, int y, uint16_t color)
 {
@@ -362,9 +363,15 @@ static inline void cute_eye_draw_round(uint16_t *fb, int w, int h, const CUTE_EY
     if (pry < 2) {
         pry = 2;
     }
-    /* Horizontal travel may leave the socket. Vertical travel stays shorter. */
-    room_x = rx * 2 / 3;
-    room_y = room_x / 2;
+    /* Keep pupil center inside the socket (was rx*2/3 and could leave the rim). */
+    room_x = rx - prx;
+    if (room_x > rx / 3) {
+        room_x = rx / 3;
+    }
+    room_y = ry - pry;
+    if (room_y > room_x / 2) {
+        room_y = room_x / 2;
+    }
     if (room_x < 1) {
         room_x = 1;
     }
@@ -373,7 +380,8 @@ static inline void cute_eye_draw_round(uint16_t *fb, int w, int h, const CUTE_EY
     }
     px = cx + (int)(look_x * (float)room_x + (look_x >= 0.0f ? 0.5f : -0.5f));
     py = cy + (int)(look_y * (float)room_y + (look_y >= 0.0f ? 0.5f : -0.5f));
-    cute_eye_fill_ellipse_in_ellipse(fb, w, h, px, py, prx, pry, cx, cy, rx, ry, CUTE_EYE_BLACK);
+    cute_eye_fill_ellipse_in_ellipse(fb, w, h, px, py, prx, pry, cx, cy, rx, ry,
+                                      cute_eye_wake_pupil_color(s, s_cute_eye_now_ms));
     if (s->happy) {
         cute_eye_draw_heart(fb, w, h, px, py, prx, pry, cx, cy, rx, ry, CUTE_EYE_RGB(255, 105, 180));
     } else if (s->sad) {
@@ -1004,7 +1012,156 @@ static inline void cute_eye_draw_classic(uint16_t *fb, int w, int h, const CUTE_
     (void)h;
 }
 
-static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EYE_STATE_T *s)
+/* font6x8 columns; bit 0 is the top row. Same glyphs as the body sleep puff. */
+static inline void cute_eye_glyph6x8(uint16_t *fb, int w, int h, int x, int y, const uint8_t cols[6], float scale,
+                                     uint16_t color, bool bold)
+{
+    int block;
+    int x_end;
+    int y_end;
+    int col;
+    int row;
+
+    if (scale < 1.0f) {
+        scale = 1.0f;
+    }
+    block = (int)(scale + 0.5f);
+    x_end = x + (int)(6.0f * scale + 0.5f);
+    y_end = y + (int)(8.0f * scale + 0.5f);
+    for (col = 0; col < 6; col++) {
+        int px     = x + (int)((float)col * scale);
+        int next_x = (col + 1 < 6) ? x + (int)((float)(col + 1) * scale) : x_end;
+        int pw     = next_x - px;
+
+        if (pw < block) {
+            pw = block;
+        }
+        for (row = 0; row < 8; row++) {
+            int py;
+            int next_y;
+            int ph;
+            int dx;
+            int dy;
+
+            if (!(cols[col] & (1 << row))) {
+                continue;
+            }
+            py     = y + (int)((float)row * scale);
+            next_y = (row + 1 < 8) ? y + (int)((float)(row + 1) * scale) : y_end;
+            ph     = next_y - py;
+            if (ph < block) {
+                ph = block;
+            }
+            for (dy = 0; dy < ph; dy++) {
+                for (dx = 0; dx < pw; dx++) {
+                    cute_eye_px(fb, w, h, px + dx, py + dy, color);
+                }
+            }
+            if (bold) {
+                for (dy = 0; dy < ph; dy++) {
+                    cute_eye_px(fb, w, h, px + pw, py + dy, color);
+                }
+                for (dx = 0; dx < pw; dx++) {
+                    cute_eye_px(fb, w, h, px + dx, py + ph, color);
+                }
+                cute_eye_px(fb, w, h, px + pw, py + ph, color);
+            }
+        }
+    }
+}
+
+static inline void cute_eye_draw_sleep_puff(uint16_t *fb, int w, int h, const CUTE_EYE_STATE_T *s, int anchor_x,
+                                            int anchor_y)
+{
+    static bool     armed;
+    static uint32_t epoch;
+    static const uint8_t dot_cols[6] = {0x00, 0x60, 0x60, 0x00, 0x00, 0x00};
+    static const uint8_t z_cols[6]   = {0x44, 0x64, 0x54, 0x4C, 0x44, 0x00};
+    static const uint8_t Z_cols[6]   = {0x61, 0x51, 0x49, 0x45, 0x43, 0x00};
+    uint32_t        t;
+    uint32_t        cycle_ms;
+    int             stage;
+    float           u;
+    float           scale;
+    int             travel_x;
+    int             travel_y;
+    int             room_x;
+    int             room_y;
+    int             gw;
+    int             gh;
+    int             cx;
+    int             y_base;
+    int             x;
+    int             y;
+    bool            bold;
+    const uint8_t  *cols;
+    uint16_t        color = CUTE_EYE_RGB(255, 255, 0);
+
+    if (!s || !s->sleep_on || s->sleep_h > 1) {
+        armed = false;
+        return;
+    }
+    if (!armed) {
+        armed = true;
+        epoch = s_cute_eye_now_ms;
+    }
+    cycle_ms = 420u * 3u + 240u;
+    t        = (s_cute_eye_now_ms - epoch) % cycle_ms;
+    if (t >= 420u * 3u) {
+        return;
+    }
+    stage = (int)(t / 420u);
+    if (stage > 2) {
+        stage = 2;
+    }
+    u     = (float)t / (float)(420u * 3u);
+    cols  = dot_cols;
+    scale = 2.0f;
+    bold  = false;
+    if (stage == 1) {
+        cols  = z_cols;
+        scale = 1.5f;
+        bold  = true;
+    } else if (stage == 2) {
+        cols  = Z_cols;
+        scale = 2.0f;
+        bold  = true;
+    }
+    gw       = (int)(6.0f * scale + 0.5f);
+    gh       = (int)(8.0f * scale + 0.5f);
+    travel_x = w / 5;
+    travel_y = h / 4 + h / 5;
+    room_x   = w - 2 - (anchor_x + 12 / 2);
+    room_y   = anchor_y - 16 - 1;
+    if (room_x < 6) {
+        room_x = 6;
+    }
+    if (room_y < 6) {
+        room_y = 6;
+    }
+    if (travel_x > room_x) {
+        travel_x = room_x;
+    }
+    if (travel_y > room_y) {
+        travel_y = room_y;
+    }
+    cx     = anchor_x + (int)(u * (float)travel_x + 0.5f);
+    y_base = anchor_y - (int)(u * (float)travel_y + 0.5f);
+    x      = cx - gw / 2;
+    y      = y_base - gh;
+    if (x + gw > w - 1) {
+        x = w - 1 - gw;
+    }
+    if (x < 0) {
+        x = 0;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    cute_eye_glyph6x8(fb, w, h, x, y, cols, scale, color, bold);
+}
+
+static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EYE_STATE_T *s, uint32_t now_ms)
 {
     float g;
     float look_x;
@@ -1050,6 +1207,7 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
     if (!fb || w < 8 || h < 8 || !s) {
         return;
     }
+    s_cute_eye_now_ms = now_ms;
     panel_w = w;
     shift   = CUTE_EYE_VIEW_SHIFT_X;
     if (shift < 0) {
@@ -1089,15 +1247,16 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
     pupil_w = cute_eye_scaled(20, g) * 5 / 4;
     /* Wider inner gap for both styles. Eye width is unchanged. */
     pupil_w = pupil_w * 4 / 3;
-    /* Classic sockets slide with gaze. Round sockets stay put. */
+    /* Round sockets stay put; pupils slide. Classic used to slide the whole
+     * socket — under external Jr gaze (gamepad/App) keep sockets fixed too. */
     offset_x = 0;
     offset_y = 0;
-    if (!s->round_eyes) {
+    if (!s->round_eyes && !s->gaze_external) {
         offset_x = (int)((float)base_w / 2.5f * look_x);
         offset_y = (int)((float)base_w / 2.5f * look_y);
     }
     eye_h_scale = 1.0f;
-    if (!s->round_eyes) {
+    if (!s->round_eyes && !s->gaze_external) {
         float pitch = fabsf(look_y * 45.0f);
 
         if (pitch > 20.0f) {
@@ -1105,6 +1264,8 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
         }
         eye_h_scale = 1.0f + 0.2f * (1.0f - pitch / 20.0f);
         typ_h       = (int)((float)base_h * eye_h_scale * 0.8f + 0.5f);
+    } else if (!s->round_eyes) {
+        typ_h = (int)((float)base_h * 0.8f + 0.5f);
     } else {
         typ_h = (int)((float)base_h * 0.8f * 1.1f + 0.5f);
     }
@@ -1119,9 +1280,9 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
     }
 
     (void)grow;
-    if (s->round_eyes) {
+    if (s->round_eyes || s->gaze_external) {
         /* Both sockets keep the same rest size. Gaze moves only the pupil. */
-        cute_rest    = 0.8f * 1.1f;
+        cute_rest    = s->round_eyes ? (0.8f * 1.1f) : 0.8f;
         left_scale   = cute_rest;
         right_scale  = cute_rest;
         left_height  = (int)((float)base_h * left_scale);
@@ -1235,6 +1396,9 @@ static inline void cute_eye_draw_frame(uint16_t *fb, int w, int h, const CUTE_EY
         cute_eye_draw_classic(fb, w, h, s, g, base_w, pupil_w, offset_x, bottom_y, left_height, right_height);
     }
     cute_eye_draw_mouth(fb, w, h, s, g, left_x, right_x);
+    if (s->sleep_on && s->sleep_h <= 1) {
+        cute_eye_draw_sleep_puff(fb, w, h, s, (left_x + right_x) / 2, top_most > 2 ? top_most - 2 : 2);
+    }
 #if CUTE_EYE_VIEW_CENTER_LINE
     {
         int cx = s_cute_eye_origin_x + w / 2;

@@ -9,6 +9,7 @@
  */
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "tal_api.h"
@@ -21,6 +22,7 @@
 #if defined(PLATFORM_ESP32)
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
@@ -45,6 +47,8 @@
 #define CUTE_EYE_FRAME_MS  50
 #define CUTE_EYE_TASK_PRIO 2
 #define CUTE_EYE_TASK_CORE 0
+/* One full frame is 25KB. Smaller DMA bursts leave room for Wi-Fi on this core. */
+#define CUTE_EYE_SPI_CHUNK 2560
 
 #define ST7735_SWRESET 0x01
 #define ST7735_SLPOUT  0x11
@@ -79,7 +83,9 @@ static MUTEX_HANDLE     s_draw_mu;
 static bool                s_panel_ready;
 static bool                s_panel_tried;
 static bool                s_anim_on;
+static volatile bool       s_paint_busy;
 static volatile uint32_t   s_draw_ms;
+static portMUX_TYPE        s_paint_mux = portMUX_INITIALIZER_UNLOCKED;
 static spi_device_handle_t s_spi;
 #endif
 
@@ -103,6 +109,29 @@ static void cute_eye_unlock(void)
 }
 
 #if CUTE_EYE_PANEL
+/* Non-blocking. The timer fallback must not wait on a frame the anim task is already painting. */
+static bool cute_eye_paint_claim(void)
+{
+    bool claimed = false;
+
+    taskENTER_CRITICAL(&s_paint_mux);
+    if (!s_paint_busy) {
+        s_paint_busy = true;
+        claimed      = true;
+    }
+    taskEXIT_CRITICAL(&s_paint_mux);
+    return claimed;
+}
+
+static void cute_eye_paint_release(void)
+{
+    taskENTER_CRITICAL(&s_paint_mux);
+    s_paint_busy = false;
+    taskEXIT_CRITICAL(&s_paint_mux);
+}
+#endif
+
+#if CUTE_EYE_PANEL
 static void cute_eye_gpio_out(gpio_num_t pin, int level)
 {
     gpio_config_t cfg;
@@ -114,18 +143,30 @@ static void cute_eye_gpio_out(gpio_num_t pin, int level)
     gpio_set_level(pin, level);
 }
 
-static void cute_eye_spi_bytes(const void *data, int nbytes)
+static bool cute_eye_spi_bytes(const void *data, int nbytes)
 {
-    spi_transaction_t tx;
+    const uint8_t *p = data;
 
-    if (nbytes <= 0 || !s_spi) {
-        return;
+    if (nbytes <= 0 || !s_spi || !data) {
+        return false;
     }
-    memset(&tx, 0, sizeof(tx));
-    tx.length    = (size_t)nbytes * 8;
-    tx.tx_buffer = data;
-    /* Queue the transfer and wait. Polling spins and stalls the other core's SPI ISR. */
-    (void)spi_device_transmit(s_spi, &tx);
+    while (nbytes > 0) {
+        spi_transaction_t tx;
+        int               n = nbytes > CUTE_EYE_SPI_CHUNK ? CUTE_EYE_SPI_CHUNK : nbytes;
+        esp_err_t         err;
+
+        memset(&tx, 0, sizeof(tx));
+        tx.length    = (size_t)n * 8;
+        tx.tx_buffer = p;
+        /* Queue the transfer and wait. Polling spins and stalls the other core's SPI ISR. */
+        err = spi_device_transmit(s_spi, &tx);
+        if (err != ESP_OK) {
+            return false;
+        }
+        p += n;
+        nbytes -= n;
+    }
+    return true;
 }
 
 static void cute_eye_cmd(uint8_t cmd)
@@ -285,7 +326,14 @@ static void cute_eye_flush(void)
     cute_eye_swap565(s_fb, n);
     gpio_set_level(CUTE_EYE_PIN_CS, 0);
     cute_eye_window();
-    cute_eye_spi_bytes(s_fb, n * (int)sizeof(uint16_t));
+    if (!cute_eye_spi_bytes(s_fb, n * (int)sizeof(uint16_t))) {
+        static bool s_spi_warned;
+
+        if (!s_spi_warned) {
+            s_spi_warned = true;
+            PR_WARN("cute eye: SPI frame send failed");
+        }
+    }
     gpio_set_level(CUTE_EYE_PIN_CS, 1);
 #else
     return;
@@ -294,23 +342,45 @@ static void cute_eye_flush(void)
 
 static void cute_eye_render(void)
 {
+    CUTE_EYE_STATE_T snap;
+    uint32_t         now;
+
     if (!s_ready || !s_fb) {
         return;
     }
+    now = cute_eye_now();
+    /* Gaze and Jr updates only need the lock for the step. Paint must not hold it. */
     cute_eye_lock();
-    cute_eye_state_step(&s_eye, cute_eye_now());
-    cute_eye_draw_frame(s_fb, s_fb_w, s_fb_h, &s_eye);
-    cute_eye_flush();
+    cute_eye_state_step(&s_eye, now);
+    snap = s_eye;
     cute_eye_unlock();
+#if CUTE_EYE_PANEL
+    if (!cute_eye_paint_claim()) {
+        return;
+    }
+#endif
+    cute_eye_draw_frame(s_fb, s_fb_w, s_fb_h, &snap, now);
+    cute_eye_flush();
+#if CUTE_EYE_PANEL
+    s_draw_ms = now;
+    cute_eye_paint_release();
+#endif
 }
 
 #if CUTE_EYE_PANEL
 static void cute_eye_task(void *arg)
 {
     (void)arg;
+    /* Open the bus on this core so the SPI ISR stays with the painter. */
+    if (!s_panel_tried) {
+        s_panel_tried = true;
+        s_panel_ready = cute_eye_panel_open();
+        if (!s_panel_ready) {
+            PR_WARN("cute eye: panel init failed, face stays in memory");
+        }
+    }
     for (;;) {
         cute_eye_render();
-        s_draw_ms = cute_eye_now();
         vTaskDelay(pdMS_TO_TICKS(CUTE_EYE_FRAME_MS));
     }
 }
@@ -361,7 +431,17 @@ void cute_eye_init(void)
     cute_eye_state_init(&s_eye);
     s_fb_w = CUTE_EYE_FB_W;
     s_fb_h = CUTE_EYE_FB_H;
-    s_fb   = tal_malloc((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t));
+#if CUTE_EYE_PANEL
+    s_fb = heap_caps_malloc((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+#endif
+    if (!s_fb) {
+        s_fb = tal_malloc((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t));
+#if CUTE_EYE_PANEL
+        if (s_fb) {
+            PR_WARN("cute eye: framebuffer is not internal DMA memory");
+        }
+#endif
+    }
     if (!s_fb) {
         PR_ERR("cute eye: framebuffer alloc failed");
         return;
@@ -369,13 +449,6 @@ void cute_eye_init(void)
     memset(s_fb, 0, (size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t));
     s_ready = true;
 #if CUTE_EYE_PANEL
-    if (!s_panel_tried) {
-        s_panel_tried = true;
-        s_panel_ready = cute_eye_panel_open();
-        if (!s_panel_ready) {
-            PR_WARN("cute eye: panel init failed, face stays in memory");
-        }
-    }
     cute_eye_anim_start();
 #else
     PR_NOTICE("cute eye: local face ready (%dx%d)", s_fb_w, s_fb_h);
@@ -391,7 +464,11 @@ void cute_eye_poll(void)
     }
     now = cute_eye_now();
 #if CUTE_EYE_PANEL
-    /* The anim task owns the panel while it keeps painting. If it stalls, draw here. */
+    /* The anim task owns the panel while it keeps painting. A second raster on this
+     * timer would block Jr updates. Draw here only after the task has stopped. */
+    if (s_anim_on && s_paint_busy) {
+        return;
+    }
     if (s_anim_on && s_draw_ms != 0 && (uint32_t)(now - s_draw_ms) < 200u) {
         return;
     }
@@ -407,11 +484,53 @@ void cute_eye_poll(void)
     cute_eye_render();
 }
 
+static bool __cute_eye_parse_jr_line(const char *cmd, int *hx, int *ry)
+{
+    const char *p = cmd;
+    int         x = 0;
+    int         y = 0;
+
+    if (!cmd || !hx || !ry) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (p[0] != 'J' || p[1] != 'r') {
+        return false;
+    }
+    p += 2;
+    if (*p != ' ' && *p != '\t') {
+        return false;
+    }
+    if (sscanf(p, "%d %d", &x, &y) != 2) {
+        return false;
+    }
+    *hx = x;
+    *ry = y;
+    return true;
+}
+
 static int __cute_eye_apply(const char *cmd)
 {
     char     tok[16];
     uint32_t now;
+    int      hx = 0;
+    int      ry = 0;
 
+    if (!cmd) {
+        return 0;
+    }
+    if (__cute_eye_parse_jr_line(cmd, &hx, &ry)) {
+        if (!s_ready) {
+            cute_eye_init();
+        }
+        now = cute_eye_now();
+        cute_eye_lock();
+        cute_eye_state_set_jr_gaze(&s_eye, hx, ry, now);
+        cute_eye_unlock();
+        return 1;
+    }
     cute_eye_copy_token(cmd, tok, sizeof(tok));
     if (tok[0] == '\0') {
         return 0;
@@ -440,7 +559,7 @@ static int __cute_eye_apply(const char *cmd)
 #else
     if (s_ready && s_fb) {
         cute_eye_state_step(&s_eye, now);
-        cute_eye_draw_frame(s_fb, s_fb_w, s_fb_h, &s_eye);
+        cute_eye_draw_frame(s_fb, s_fb_w, s_fb_h, &s_eye, now);
         cute_eye_flush();
     }
 #endif
@@ -503,11 +622,29 @@ bool cute_eye_take_command(const char *cmd)
 
 bool cute_eye_accept_line(const char *cmd)
 {
-    int kind = __cute_eye_apply(cmd);
+    int  kind = __cute_eye_apply(cmd);
+    int  hx;
+    int  ry;
 
     if (kind == 0) {
         return false;
     }
-    PR_NOTICE("cute eye: \"%s\"", cmd);
+    /* Jr gaze streams at stick rate; keep the log quiet. */
+    if (!__cute_eye_parse_jr_line(cmd, &hx, &ry)) {
+        PR_NOTICE("cute eye: \"%s\"", cmd);
+    }
     return true;
+}
+
+void cute_eye_set_jr_gaze(int hx, int ry)
+{
+    uint32_t now;
+
+    if (!s_ready) {
+        cute_eye_init();
+    }
+    now = cute_eye_now();
+    cute_eye_lock();
+    cute_eye_state_set_jr_gaze(&s_eye, hx, ry, now);
+    cute_eye_unlock();
 }

@@ -35,6 +35,7 @@
 #define CUTE_EYE_SLEEP_FALL_MS      500u
 #define CUTE_EYE_SLEEP_RISE_MS      160u
 #define CUTE_EYE_SLEEP_HOLD_MS      500u
+#define CUTE_EYE_WAKE_PUPIL_MS      2000u
 
 typedef struct {
     bool     listen;
@@ -45,6 +46,9 @@ typedef struct {
     bool     sleep_on;
     int      sleep_h;
     uint32_t sleep_start_ms;
+    /* After ver: pupil fades light-gray -> black (matches body wakePupil). */
+    bool     wake_pupil;
+    uint32_t wake_pupil_ms;
 
     float    talk_width;
     float    talk_vel;
@@ -81,6 +85,10 @@ typedef struct {
     uint32_t sacc_pause_until;
     uint32_t sacc_fix_until;
 
+    /* Body forwards gamepad/App Jr gaze over UART. Hold overrides idle saccades. */
+    bool     gaze_external;
+    uint32_t gaze_external_ms;
+
     uint8_t  blink_phase;
     float    blink_t;
     uint32_t blink_phase_ms;
@@ -90,6 +98,14 @@ typedef struct {
     char color;
     bool round_eyes;
 } CUTE_EYE_STATE_T;
+
+#ifndef CUTE_EYE_GAZE_EXTERNAL_HOLD_MS
+#define CUTE_EYE_GAZE_EXTERNAL_HOLD_MS 400u
+#endif
+/* Match OpenCat RSTICK_EYE_VSTICK_FRACTION: full stick maps past ±1 then clamps. */
+#ifndef CUTE_EYE_JR_VSTICK_FRACTION
+#define CUTE_EYE_JR_VSTICK_FRACTION 0.40f
+#endif
 
 static inline int cute_eye_rand(int span)
 {
@@ -275,6 +291,8 @@ static inline void cute_eye_state_apply_sub(CUTE_EYE_STATE_T *s, char c, uint32_
     } else if (c == 's') {
         cute_eye_state_set_mood(s, 2, false);
     } else if (c == 'R') {
+        s->wake_pupil     = false;
+        s->wake_pupil_ms  = 0;
         s->sleep_on       = true;
         s->sleep_h        = 10;
         s->sleep_start_ms = now_ms;
@@ -282,6 +300,10 @@ static inline void cute_eye_state_apply_sub(CUTE_EYE_STATE_T *s, char c, uint32_
         s->blink_phase    = CUTE_EYE_BLINK_IDLE;
         s->blink_t        = 0.0f;
     } else if (c == 'r') {
+        if (s->sleep_on) {
+            s->wake_pupil    = true;
+            s->wake_pupil_ms = now_ms;
+        }
         s->sleep_on       = false;
         s->sleep_h        = 0;
         s->sleep_start_ms = 0;
@@ -480,6 +502,41 @@ static inline void cute_eye_pick_saccade_target(const CUTE_EYE_STATE_T *s, float
     }
 }
 
+static inline void cute_eye_state_set_jr_gaze(CUTE_EYE_STATE_T *s, int hx, int ry, uint32_t now_ms)
+{
+    float sF = CUTE_EYE_JR_VSTICK_FRACTION;
+
+    if (!s) {
+        return;
+    }
+    if (hx < -125) {
+        hx = -125;
+    } else if (hx > 125) {
+        hx = 125;
+    }
+    if (ry < -125) {
+        ry = -125;
+    } else if (ry > 125) {
+        ry = 125;
+    }
+    if (hx > -3 && hx < 3 && ry > -3 && ry < 3) {
+        s->gaze_external = false;
+        s->saccading     = false;
+        s->sacc_reverse  = false;
+        s->gaze_external_ms = now_ms;
+        return;
+    }
+    if (sF < 0.05f) {
+        sF = 0.05f;
+    }
+    s->gaze_external    = true;
+    s->gaze_external_ms = now_ms;
+    s->saccading        = false;
+    s->sacc_reverse     = false;
+    s->gaze_x           = cute_eye_clampf(-(float)hx / (125.0f * sF), -1.0f, 1.0f);
+    s->gaze_y           = cute_eye_clampf((float)ry / (125.0f * sF), -1.0f, 1.0f);
+}
+
 static inline void cute_eye_state_step_gaze(CUTE_EYE_STATE_T *s, uint32_t now_ms)
 {
     float t;
@@ -491,6 +548,14 @@ static inline void cute_eye_state_step_gaze(CUTE_EYE_STATE_T *s, uint32_t now_ms
     float last_l2;
     float new_l2;
     float dot;
+
+    if (s->gaze_external) {
+        if ((uint32_t)(now_ms - s->gaze_external_ms) > CUTE_EYE_GAZE_EXTERNAL_HOLD_MS) {
+            s->gaze_external = false;
+        } else {
+            return;
+        }
+    }
 
     if (s->sacc_reverse) {
         if ((int32_t)(now_ms - s->sacc_pause_until) < 0) {
@@ -608,10 +673,39 @@ static inline void cute_eye_state_step_blink(CUTE_EYE_STATE_T *s, uint32_t now_m
     }
 }
 
+static inline float cute_eye_wake_pupil_mix(const CUTE_EYE_STATE_T *s, uint32_t now_ms)
+{
+    uint32_t elapsed;
+
+    if (!s || !s->wake_pupil) {
+        return 0.0f;
+    }
+    elapsed = now_ms - s->wake_pupil_ms;
+    if (elapsed >= CUTE_EYE_WAKE_PUPIL_MS) {
+        return 0.0f;
+    }
+    return 1.0f - (float)elapsed / (float)CUTE_EYE_WAKE_PUPIL_MS;
+}
+
+static inline uint16_t cute_eye_wake_pupil_color(const CUTE_EYE_STATE_T *s, uint32_t now_ms)
+{
+    float mix = cute_eye_wake_pupil_mix(s, now_ms);
+    int   c;
+
+    if (mix <= 0.0f) {
+        return 0;
+    }
+    c = (int)(200.0f * mix + 0.5f);
+    return (uint16_t)((((uint16_t)(c & 0xF8)) << 8) | (((uint16_t)(c & 0xFC)) << 3) | ((uint16_t)c >> 3));
+}
+
 static inline void cute_eye_state_step(CUTE_EYE_STATE_T *s, uint32_t now_ms)
 {
     if (s->sleep_on) {
         s->sleep_h = cute_eye_sleep_height_at(now_ms - s->sleep_start_ms);
+    }
+    if (s->wake_pupil && (uint32_t)(now_ms - s->wake_pupil_ms) >= CUTE_EYE_WAKE_PUPIL_MS) {
+        s->wake_pupil = false;
     }
     cute_eye_state_step_blink(s, now_ms);
     cute_eye_state_step_talk(s, now_ms);
