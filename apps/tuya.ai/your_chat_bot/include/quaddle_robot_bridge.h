@@ -25,6 +25,7 @@ OPERATE_RET quaddle_robot_bridge_queue_ai_command_tracked(const char *cmd, const
 OPERATE_RET quaddle_robot_bridge_queue_ai_command_front(const char *cmd, const char *source);
 void        quaddle_robot_bridge_hold_ai_body_commands(void);
 void        quaddle_robot_bridge_release_ai_body_hold(void);
+void        quaddle_robot_bridge_end_command_turn(void);
 void        quaddle_robot_bridge_flush_deferred_mouse_transform(void);
 bool        quaddle_robot_bridge_has_deferred_mouse_transform(void);
 bool        quaddle_robot_bridge_mouse_exclusive(void);

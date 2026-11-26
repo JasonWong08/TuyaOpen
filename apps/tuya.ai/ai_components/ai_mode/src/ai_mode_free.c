@@ -62,6 +62,7 @@ static AI_MODE_STATE_E sg_mode_set_state = AI_MODE_STATE_INIT;
 static AI_MODE_STATE_E sg_mode_cur_state = AI_MODE_STATE_INVALID;
 static bool            sg_is_wakeup = false;
 static bool            sg_text_inject_oneshot = false;
+static bool            sg_text_inject_tts_started = false;
 static bool            sg_text_inject_duplicate_suppressed = false;
 static bool            sg_text_inject_nlg_time_valid = false;
 static bool            sg_text_inject_nlg_had_content = false;
@@ -81,9 +82,12 @@ static TIMER_ID        sg_listen_arm_timer = NULL;
 static uint32_t        sg_listen_timeout_ms = AI_CHAT_LISTEN_TIMEOUT_MS;
 static uint32_t        sg_response_timeout_ms = AI_CHAT_RESPONSE_TIMEOUT_MS;
 static char            sg_exit_prompt_zh[] =
-    "请只回复下面这句话，不要添加任何其他内容：没听到你说话，我先休息一会儿啦。需要我的时候，再叫我哦！";
+    // "请只回复下面这句话，不要添加任何其他内容：没听到你说话，我先休息一会儿啦。需要我的时候，再叫我哦！";
+    "请只简短回复下面这句话类似的意思：没听到你说话，我先休息一会儿啦。需要我的时候，再叫我哦！";
 static char sg_exit_prompt_en[] =
-    "Reply in English with exactly this sentence and nothing else:I didn't hear you, so I'll rest for a while."
+    // "Reply in English with exactly this sentence and nothing else:I didn't hear you, so I'll rest for a while."
+    // "Call me when you need me!";
+    "Reply in short English sentence that's close to this sentence:I didn't hear you, so I'll rest for a while."
     "Call me when you need me!";
 #if defined(ENABLE_AI_LANGUAGE_ENGLISH) && (ENABLE_AI_LANGUAGE_ENGLISH == 1)
 static bool sg_use_english_exit_prompt = true;
@@ -187,6 +191,12 @@ static void __ai_mode_free_begin_exit(void)
 {
     OPERATE_RET rt;
 
+    /* A boot greeting or other one-shot text is not a failed listen. */
+    if (sg_text_inject_oneshot) {
+        PR_NOTICE("mode free skip rest announcement during text inject");
+        return;
+    }
+
     if (sg_goodbye_pending || sg_mode_set_state == AI_MODE_STATE_IDLE) {
         return;
     }
@@ -227,7 +237,9 @@ static void __ai_mode_free_finish_text_inject(void)
     }
 
     PR_NOTICE("mode free text inject done, stay idle (no listen)");
+    tal_sw_timer_stop(sg_enter_idle_timer);
     sg_text_inject_oneshot = false;
+    sg_text_inject_tts_started = false;
     sg_text_inject_duplicate_suppressed = false;
     sg_text_inject_nlg_time_valid = false;
     sg_text_inject_nlg_had_content = false;
@@ -649,10 +661,16 @@ static OPERATE_RET __ai_mode_free_handle_event(AI_NOTIFY_EVENT_T *event)
         }
         break;
         case AI_USER_EVT_TTS_PRE: {
+            if (sg_text_inject_oneshot) {
+                sg_text_inject_tts_started = true;
+            }
             MODE_STATE_CHANGE(sg_mode_set_state, AI_MODE_STATE_SPEAK);
         }
         break;
         case AI_USER_EVT_TTS_START: {
+            if (sg_text_inject_oneshot) {
+                sg_text_inject_tts_started = true;
+            }
             if (sg_exit_pending && !sg_goodbye_pending) {
                 sg_exit_reply_started = true;
                 PR_NOTICE("mode free explicit exit reply started");
@@ -676,6 +694,10 @@ static OPERATE_RET __ai_mode_free_handle_event(AI_NOTIFY_EVENT_T *event)
             if (sg_goodbye_pending || sg_exit_pending) {
                 __ai_mode_free_complete_exit();
             } else if (sg_text_inject_oneshot) {
+                if (!sg_text_inject_tts_started) {
+                    PR_DEBUG("mode free ignore tts abort before text-inject audio");
+                    break;
+                }
                 __ai_mode_free_finish_text_inject();
             }
         }
@@ -689,6 +711,12 @@ static OPERATE_RET __ai_mode_free_handle_event(AI_NOTIFY_EVENT_T *event)
                  * natural reply to an explicit goodbye. */
                 PR_DEBUG("mode free ignore play end before explicit exit reply");
             } else if (sg_text_inject_oneshot) {
+                /* CHAT_BREAK stops the player before the injected reply
+                 * starts. That stop is not the end of the greeting. */
+                if (!sg_text_inject_tts_started) {
+                    PR_DEBUG("mode free ignore play end before text-inject audio");
+                    break;
+                }
                 __ai_mode_free_finish_text_inject();
             } else if (sg_is_wakeup && !sg_exit_pending) {
                 sg_empty_asr_count = 0;
@@ -697,8 +725,10 @@ static OPERATE_RET __ai_mode_free_handle_event(AI_NOTIFY_EVENT_T *event)
                  * recovery delay here can reset AFE after the user has already
                  * started a short utterance and clip its first syllable. */
                 __ai_mode_free_schedule_listen_arm(AI_CHAT_POST_PLAY_ARM_DELAY_MS);
-            } else {
-                __ai_mode_free_begin_exit();
+            } else if (sg_mode_set_state != AI_MODE_STATE_IDLE) {
+                /* Playback outside a wakeup listen is not "nobody spoke". */
+                PR_NOTICE("mode free play end while not listening, stay idle");
+                MODE_STATE_CHANGE(sg_mode_set_state, AI_MODE_STATE_IDLE);
             }
         }
         break;        
@@ -839,6 +869,9 @@ OPERATE_RET ai_mode_free_prepare_text_inject(void)
     if (sg_listen_arm_timer) {
         tal_sw_timer_stop(sg_listen_arm_timer);
     }
+    /* Drop a listen-timeout that would otherwise announce rest while this
+     * one-shot reply is still being prepared. enter_think arms the response timer. */
+    tal_sw_timer_stop(sg_enter_idle_timer);
     sg_pending_vad_start = false;
     ai_audio_input_output_set(false);
     ai_audio_input_wakeup_set(false);
@@ -847,6 +880,7 @@ OPERATE_RET ai_mode_free_prepare_text_inject(void)
     /* One-shot `>` / UART text: reply then IDLE, do not arm listen. */
     sg_is_wakeup = false;
     sg_text_inject_oneshot = true;
+    sg_text_inject_tts_started = false;
     sg_text_inject_duplicate_suppressed = false;
     sg_text_inject_nlg_time_valid = false;
     sg_text_inject_nlg_had_content = false;

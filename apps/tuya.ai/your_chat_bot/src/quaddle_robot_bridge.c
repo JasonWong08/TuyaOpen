@@ -18,6 +18,7 @@
 #include "app_chat_bot.h"
 #include "ai_manage_mode.h"
 #include "tuya_config.h"
+#include "tuya_iot.h"
 
 #if defined(ENABLE_CHAT_BOT_ROBOT_SECOND_UART) && ENABLE_CHAT_BOT_ROBOT_SECOND_UART
 
@@ -33,7 +34,6 @@
 #define AI_COMMAND_ARBITRATION_MS  120
 #define AI_COMMAND_QUEUE_MAX       8
 #define AI_COMMAND_TOKEN_TIMEOUT_MS 20000
-#define AI_COMMAND_ASR_MCP_DEDUPE_MS 5000
 #define AI_BODY_HOLD_TIMEOUT_MS    8000
 #define AI_MOUSE_DEFER_TIMEOUT_MS  6000
 #define AI_MOUSE_EXCLUSIVE_MS      1600
@@ -378,18 +378,35 @@ static bool ai_should_hold_front_command(void)
     return !ai_cmd_is_eye_color(s_ai_queue_cmd[s_ai_queue_head]);
 }
 
-static bool ai_should_drop_mcp_duplicate(const char *cmd)
+static bool ai_turn_already_has_command(const char *cmd)
 {
-    uint32_t now;
-
+    /* The local phrase table and the model tool both emit a body command for
+     * one utterance. Keep the first until this reply ends. A clock timeout
+     * lets a slow tool call run the same action again. */
     if (!cmd || s_last_asr_cmd[0] == '\0' || s_last_asr_cmd_ms == 0) {
         return false;
     }
-    now = now_ms();
-    if ((uint32_t)(now - s_last_asr_cmd_ms) > AI_COMMAND_ASR_MCP_DEDUPE_MS) {
-        return false;
-    }
     return ai_command_same_or_similar(s_last_asr_cmd, s_last_asr_cmd_head, cmd);
+}
+
+static uint32_t ai_inflight_ticket(const char *cmd)
+{
+    uint8_t i;
+
+    if (!cmd || cmd[0] == '\0') {
+        return 0;
+    }
+    if ((s_pending_ai_active || s_ai_waiting_token) && strcmp(s_pending_ai_cmd, cmd) == 0) {
+        return s_pending_ai_ticket;
+    }
+    for (i = 0; i < s_ai_queue_count; i++) {
+        uint8_t index = (uint8_t)((s_ai_queue_head + i) % AI_COMMAND_QUEUE_MAX);
+
+        if (strcmp(s_ai_queue_cmd[index], cmd) == 0) {
+            return s_ai_queue_ticket[index];
+        }
+    }
+    return 0;
 }
 
 static void clear_ai_command_queue(void)
@@ -1725,12 +1742,23 @@ OPERATE_RET quaddle_robot_bridge_queue_ai_command_tracked(const char *cmd, const
                   src, quaddle_robot_bridge_gamepad_active_remaining_ms());
         return OPRT_OK;
     }
-    if (ai_source_is(src, "MCP") && ai_should_drop_mcp_duplicate(cmd)) {
+    {
+        uint32_t existing = ai_inflight_ticket(cmd);
+
+        if (existing != 0) {
+            if (ticket) {
+                *ticket = existing;
+            }
+            PR_NOTICE("robot arbitration: %s command \"%s\" skipped; already in flight", src, cmd);
+            return OPRT_OK;
+        }
+    }
+    if ((ai_source_is(src, "MCP") || ai_source_is(src, "ASR")) && ai_turn_already_has_command(cmd)) {
         if (ticket) {
             *ticket = s_last_asr_ticket;
         }
-        PR_NOTICE("robot arbitration: MCP command \"%s\" skipped; recent ASR command \"%s\" already queued",
-                  cmd, s_last_asr_cmd);
+        PR_NOTICE("robot arbitration: %s command \"%s\" skipped; this utterance already queued \"%s\"",
+                  src, cmd, s_last_asr_cmd);
         return OPRT_OK;
     }
 
@@ -1779,6 +1807,14 @@ void quaddle_robot_bridge_hold_ai_body_commands(void)
     PR_NOTICE("robot arbitration: hold AI body commands until talk expression");
 }
 
+void quaddle_robot_bridge_end_command_turn(void)
+{
+    s_last_asr_cmd[0]      = '\0';
+    s_last_asr_cmd_head[0] = '\0';
+    s_last_asr_cmd_ms      = 0;
+    s_last_asr_ticket      = 0;
+}
+
 void quaddle_robot_bridge_release_ai_body_hold(void)
 {
     if (!s_ai_body_hold) {
@@ -1816,7 +1852,9 @@ OPERATE_RET quaddle_robot_bridge_queue_ai_command_front(const char *cmd, const c
     if (!cmd || cmd[0] == '\0') {
         return OPRT_INVALID_PARM;
     }
-    if (ai_queue_contains_cmd(cmd) || (ai_source_is(src, "NLG") && ai_should_drop_mcp_duplicate(cmd))) {
+    if (ai_queue_contains_cmd(cmd) ||
+        ((ai_source_is(src, "NLG") || ai_source_is(src, "ASR") || ai_source_is(src, "MCP")) &&
+         ai_turn_already_has_command(cmd))) {
         PR_NOTICE("robot arbitration: front command \"%s\" from %s skipped; already queued", cmd, src);
         return OPRT_OK;
     }
@@ -1965,6 +2003,43 @@ static bool robot_rx_parse_user_text(const char *line, char *out, size_t out_len
     return out[0] != '\0';
 }
 
+/* Body asks with "Si?~" and waits for an answer. Reply "Si" + the last 5
+ * UUID characters + '~', or "SiNull~" when there is no authorized UUID. */
+static void reply_uuid_suffix(void)
+{
+    extern tuya_iot_license_t license;
+    const char               *uuid = license.uuid;
+    size_t                    len;
+    char                      line[16];
+    int                       n;
+    bool                      authorized = true;
+
+    if (!uuid || uuid[0] == '\0' || strcmp(uuid, TUYA_OPENSDK_UUID) == 0) {
+        authorized = false;
+    } else {
+        len = strlen(uuid);
+        if (len < 5) {
+            authorized = false;
+        } else {
+            n = snprintf(line, sizeof(line), "Si%.5s~", uuid + (len - 5));
+            if (n != 8) {
+                authorized = false;
+            }
+        }
+    }
+    if (!authorized) {
+        n = snprintf(line, sizeof(line), "SiNull~");
+        if (n != 7) {
+            return;
+        }
+    }
+    if (second_uart_send_data_force((const uint8_t *)line, (size_t)n) != OPRT_OK) {
+        PR_WARN("robot uart: uuid suffix send failed");
+        return;
+    }
+    PR_NOTICE("robot uart: uuid suffix %s", authorized ? "sent" : "SiNull");
+}
+
 void quaddle_robot_bridge_handle_robot_rx(char ch)
 {
     quaddle_robot_bridge_handle_robot_token(ch);
@@ -1990,6 +2065,13 @@ void quaddle_robot_bridge_handle_robot_rx(char ch)
         }
         s_robot_rx_line_len = 0;
         s_robot_rx_line[0] = '\0';
+        return;
+    }
+    if (ch == '~' && s_robot_rx_line_len == 3 && s_robot_rx_line[0] == 'S' && s_robot_rx_line[1] == 'i' &&
+        s_robot_rx_line[2] == '?') {
+        s_robot_rx_line_len = 0;
+        s_robot_rx_line[0]  = '\0';
+        reply_uuid_suffix();
         return;
     }
     if (s_robot_rx_line_len + 1 >= sizeof(s_robot_rx_line)) {

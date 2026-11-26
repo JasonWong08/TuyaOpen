@@ -203,6 +203,7 @@ void ai_app_on_free_mode_exit(void)
     s_applied_mood = ROBOT_EYE_MOOD_NONE;
     s_stance_sent = false;
     __robot_uart_voice_reset_reply_mood();
+    quaddle_robot_bridge_end_command_turn();
     quaddle_robot_bridge_release_ai_body_hold();
     if (was_talking) {
         __robot_uart_voice_send_body_mouth(ROBOT_UART_CMD_TALK_ANIM_STOP);
@@ -224,6 +225,7 @@ void ai_app_on_text_inject_done(void)
      * before PLAY_END handling so we send vt once and do not follow with vet.
      */
     s_text_inject_active = false;
+    quaddle_robot_bridge_end_command_turn();
     if (!was_talking) {
         return;
     }
@@ -286,6 +288,7 @@ void robot_uart_voice_on_event(const AI_NOTIFY_EVENT_T *event)
         s_talking = false;
         if (s_expect_vet) {
             s_expect_vet = false;
+            quaddle_robot_bridge_end_command_turn();
             if (!quaddle_robot_bridge_has_deferred_mouse_transform()) {
                 __robot_uart_voice_send_now(ROBOT_UART_CMD_TALK_END);
                 __robot_uart_voice_send_body_mouth(ROBOT_UART_CMD_TALK_ANIM_STOP);
