@@ -20,6 +20,7 @@
 
 #include "ai_user_event.h"
 #include "ai_skill.h"
+#include "ai_mode_free.h"
 
 __attribute__((weak)) bool ai_app_should_suppress_tts_audio(void)
 {
@@ -67,7 +68,9 @@ OPERATE_RET __ai_agent_event_cb(AI_EVENT_TYPE type, AI_PACKET_PT ptype, AI_EVENT
     if (AI_EVENT_START == type) {
         if (AI_PT_AUDIO == ptype) {
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
-            if (ai_app_should_suppress_tts_audio()) {
+            if (ai_mode_free_note_goodbye_tts_start()) {
+                __s_tts_start_deferred = true;
+            } else if (ai_app_should_suppress_tts_audio()) {
                 __s_tts_start_deferred = true;
                 PR_NOTICE("ai agent: defer TTS while app suppresses preliminary audio");
             } else {
@@ -145,7 +148,7 @@ OPERATE_RET __ai_agent_media_data_cb(AI_PACKET_PT type, char *data, uint32_t len
     OPERATE_RET rt = OPRT_OK;
     if(type == AI_PT_AUDIO) {
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
-        if (ai_app_should_suppress_tts_audio()) {
+        if (ai_app_should_suppress_tts_audio() || ai_mode_free_drop_duplicate_goodbye_tts()) {
             return OPRT_OK;
         }
         if (__s_tts_start_deferred) {

@@ -71,7 +71,9 @@ static bool            sg_pending_vad_start = false;
 static bool            sg_exit_pending = false;
 static bool            sg_exit_reply_started = false;
 static bool            sg_goodbye_pending = false;
+static bool            sg_goodbye_tts_started = false;
 static bool            sg_goodbye_duplicate_suppressed = false;
+static bool            sg_goodbye_nlg_had_content = false;
 static bool            sg_goodbye_nlg_time_valid = false;
 static uint8_t         sg_empty_asr_count = 0;
 static uint8_t         sg_listen_arm_retries = 0;
@@ -179,6 +181,8 @@ static void __ai_mode_free_complete_exit(void)
     sg_pending_vad_start = false;
     sg_exit_pending = false;
     sg_exit_reply_started = false;
+    sg_goodbye_tts_started = false;
+    sg_goodbye_nlg_had_content = false;
     sg_goodbye_nlg_time_valid = false;
     sg_goodbye_nlg_last_timeindex = 0;
     sg_empty_asr_count = 0;
@@ -214,7 +218,9 @@ static void __ai_mode_free_begin_exit(void)
     sg_exit_pending = false;
     sg_exit_reply_started = false;
     sg_goodbye_pending = true;
+    sg_goodbye_tts_started = false;
     sg_goodbye_duplicate_suppressed = false;
+    sg_goodbye_nlg_had_content = false;
     sg_goodbye_nlg_time_valid = false;
     sg_goodbye_nlg_last_timeindex = 0;
     MODE_STATE_CHANGE(sg_mode_set_state, AI_MODE_STATE_THINK);
@@ -250,25 +256,6 @@ static void __ai_mode_free_finish_text_inject(void)
     MODE_STATE_CHANGE(sg_mode_set_state, AI_MODE_STATE_IDLE);
 }
 
-static bool __ai_mode_free_is_goodbye_prefix(const AI_NOTIFY_TEXT_T *text)
-{
-    const char *prefix = sg_use_english_exit_prompt ? "I didn't hear you" : "没听到你说话";
-    size_t      prefix_len = strlen(prefix);
-    size_t      offset = 0;
-
-    if (!text || !text->data) {
-        return false;
-    }
-
-    while (offset < text->datalen &&
-           (text->data[offset] == ' ' || text->data[offset] == '\t' || text->data[offset] == '\r' ||
-            text->data[offset] == '\n')) {
-        offset++;
-    }
-
-    return text->datalen - offset >= prefix_len && memcmp(text->data + offset, prefix, prefix_len) == 0;
-}
-
 static bool __ai_mode_free_suppress_duplicate_goodbye(const AI_NOTIFY_TEXT_T *text)
 {
     if (!sg_goodbye_pending || !text || !text->data || text->datalen == 0) {
@@ -276,13 +263,12 @@ static bool __ai_mode_free_suppress_duplicate_goodbye(const AI_NOTIFY_TEXT_T *te
     }
 
     /*
-     * The cloud agent may produce a preliminary answer and then start a
-     * second final-answer phase in the same request. Its NLG timeIndex resets
-     * at that boundary. For the fixed goodbye prompt both phases can contain
-     * the same sentence, which otherwise makes the TTS stream speak twice.
+     * The exit prompt asks for a short similar sentence, so the second cloud
+     * phase no longer has to start with the old fixed words. A backwards
+     * timeIndex after audio has started is that second phase.
      */
-    if (!sg_goodbye_duplicate_suppressed && text->timeindex > 0 && sg_goodbye_nlg_time_valid &&
-        text->timeindex < sg_goodbye_nlg_last_timeindex && __ai_mode_free_is_goodbye_prefix(text)) {
+    if (!sg_goodbye_duplicate_suppressed && sg_goodbye_tts_started && sg_goodbye_nlg_had_content &&
+        sg_goodbye_nlg_time_valid && text->timeindex > 0 && text->timeindex < sg_goodbye_nlg_last_timeindex) {
         PR_WARN("mode free suppress duplicate goodbye phase, timeIndex %u -> %u",
                 (unsigned int)sg_goodbye_nlg_last_timeindex, (unsigned int)text->timeindex);
         sg_goodbye_duplicate_suppressed = true;
@@ -293,12 +279,37 @@ static bool __ai_mode_free_suppress_duplicate_goodbye(const AI_NOTIFY_TEXT_T *te
         return true;
     }
 
+    if (text->timeindex > 0 && sg_goodbye_nlg_time_valid && text->timeindex < sg_goodbye_nlg_last_timeindex) {
+        sg_goodbye_nlg_had_content = false;
+    }
+    if (text->data[0] != '\0') {
+        sg_goodbye_nlg_had_content = true;
+    }
     if (text->timeindex > 0) {
         sg_goodbye_nlg_last_timeindex = text->timeindex;
         sg_goodbye_nlg_time_valid = true;
     }
 
     return false;
+}
+
+bool ai_mode_free_note_goodbye_tts_start(void)
+{
+    if (!sg_goodbye_pending) {
+        return false;
+    }
+    if (sg_goodbye_tts_started) {
+        sg_goodbye_duplicate_suppressed = true;
+        PR_WARN("mode free drop extra goodbye TTS stream");
+        return true;
+    }
+    sg_goodbye_tts_started = true;
+    return false;
+}
+
+bool ai_mode_free_drop_duplicate_goodbye_tts(void)
+{
+    return sg_goodbye_pending && sg_goodbye_duplicate_suppressed;
 }
 
 static bool __ai_mode_free_suppress_duplicate_text_inject(const AI_NOTIFY_TEXT_T *text)
@@ -671,6 +682,9 @@ static OPERATE_RET __ai_mode_free_handle_event(AI_NOTIFY_EVENT_T *event)
             if (sg_text_inject_oneshot) {
                 sg_text_inject_tts_started = true;
             }
+            if (sg_goodbye_pending) {
+                sg_goodbye_tts_started = true;
+            }
             if (sg_exit_pending && !sg_goodbye_pending) {
                 sg_exit_reply_started = true;
                 PR_NOTICE("mode free explicit exit reply started");
@@ -912,6 +926,16 @@ OPERATE_RET ai_mode_free_register(void)
 
 void ai_mode_free_request_exit(void)
 {
+}
+
+bool ai_mode_free_note_goodbye_tts_start(void)
+{
+    return false;
+}
+
+bool ai_mode_free_drop_duplicate_goodbye_tts(void)
+{
+    return false;
 }
 
 OPERATE_RET ai_mode_free_prepare_text_inject(void)

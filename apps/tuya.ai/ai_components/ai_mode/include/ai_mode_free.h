@@ -39,6 +39,12 @@ OPERATE_RET ai_mode_free_register(void);
 
 void ai_mode_free_request_exit(void);
 
+/* True when this goodbye audio start is a repeat and must not be played. */
+bool ai_mode_free_note_goodbye_tts_start(void);
+
+/* True while a repeat goodbye stream should not be fed to the player. */
+bool ai_mode_free_drop_duplicate_goodbye_tts(void);
+
 /** Close listen/mic for a one-shot `>` sentence; PLAY_END returns to IDLE. */
 OPERATE_RET ai_mode_free_prepare_text_inject(void);
 
