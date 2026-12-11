@@ -3,7 +3,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="${ROOT}/apps/tuya.ai/your_chat_bot"
-PETOI_TUYA_FW_DIR="/Volumes/PetoiSpace/Quaddle/Upload_Firmwares/Firmwares/Tuya"
+HOST_OS="$(uname -s)"
+case "${HOST_OS}" in
+    Linux)
+        PETOI_TUYA_FW_DIR="${PETOI_TUYA_FW_DIR:-/run/user/1000/gvfs/smb-share:server=ds224plus.local,share=petoispace/Quaddle/Upload_Firmwares/Firmwares/Tuya}"
+        ;;
+    Darwin)
+        PETOI_TUYA_FW_DIR="${PETOI_TUYA_FW_DIR:-/Volumes/PetoiSpace/Quaddle/Upload_Firmwares/Firmwares/Tuya}"
+        ;;
+    *)
+        echo "Unsupported operating system: ${HOST_OS}" >&2
+        builtin exit 1
+        ;;
+esac
 PETOI_TUYA_FW_HIST_DIR="${PETOI_TUYA_FW_DIR}/Histories"
 
 # ./build_and_flash.sh starts a child shell, so this cannot nest into the
@@ -21,13 +33,6 @@ fi
 unset -f exit 2>/dev/null || true
 
 TOS=("${OPEN_SDK_PYTHON:-${ROOT}/.venv/bin/python}" "${ROOT}/tos.py")
-
-PORT_NAME="$(ls /dev | grep usb | grep '^cu.usbmodem' | head -n 1 || true)"
-if [[ -z "${PORT_NAME}" ]]; then
-    echo "No cu.usbmodem* found from: ls /dev | grep usb" >&2
-    builtin exit 1
-fi
-PORT="/dev/${PORT_NAME}"
 
 cd "${APP_DIR}"
 export PYTHONUNBUFFERED=1
@@ -48,7 +53,11 @@ firmware_bin_digest() {
     if [ -z "${path}" ] || [ ! -f "${path}" ]; then
         return 0
     fi
-    shasum -a 256 "${path}" | awk '{print $1}'
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${path}" | awk '{print $1}'
+    else
+        shasum -a 256 "${path}" | awk '{print $1}'
+    fi
 }
 
 dated_qio_bin_name() {
@@ -88,7 +97,7 @@ publish_firmware_to_petoispace() {
     if [ -z "${src}" ] || [ ! -f "${src}" ]; then
         return 0
     fi
-    if [ ! -d "/Volumes/PetoiSpace" ] || [ ! -d "${PETOI_TUYA_FW_DIR}" ]; then
+    if [ ! -d "${PETOI_TUYA_FW_DIR}" ]; then
         echo "PetoiSpace Tuya firmware dir not mounted, skip publish: ${PETOI_TUYA_FW_DIR}" >&2
         return 0
     fi
@@ -141,11 +150,31 @@ BIN_AFTER="$(find_firmware_bin)"
 DIGEST_AFTER="$(firmware_bin_digest "${BIN_AFTER}")"
 
 if [ -n "${DIGEST_BEFORE}" ] && [ "${DIGEST_BEFORE}" = "${DIGEST_AFTER}" ]; then
-    echo "Firmware unchanged, skip copying a new bin to ${ROOT}"
-else
-    FIRMWARE_STAMP="$(date +%Y%m%d_%H%M)"
-    copy_firmware_bin "${FIRMWARE_STAMP}"
-    publish_firmware_to_petoispace "${BIN_AFTER}" "${FIRMWARE_STAMP}"
+    echo "Firmware unchanged, skip copying and flashing"
+    builtin exit 0
+fi
+
+FIRMWARE_STAMP="$(date +%Y%m%d_%H%M)"
+copy_firmware_bin "${FIRMWARE_STAMP}"
+publish_firmware_to_petoispace "${BIN_AFTER}" "${FIRMWARE_STAMP}"
+
+# Detect the serial port only when there is new firmware to flash.
+# PORT can be supplied explicitly, e.g. PORT=/dev/ttyACM1 ./build_and_flash.sh.
+if [ -z "${PORT:-}" ]; then
+    case "${HOST_OS}" in
+        Linux) PORT_CANDIDATES=(/dev/ttyACM* /dev/ttyUSB*) ;;
+        Darwin) PORT_CANDIDATES=(/dev/cu.usbmodem*) ;;
+    esac
+    for candidate in "${PORT_CANDIDATES[@]}"; do
+        if [ -c "${candidate}" ]; then
+            PORT="${candidate}"
+            break
+        fi
+    done
+fi
+if [ -z "${PORT:-}" ] || [ ! -c "${PORT}" ]; then
+    echo "Serial port not found. Firmware saved; set PORT to an available serial device." >&2
+    builtin exit 1
 fi
 
 echo "Flash ${PORT}"
