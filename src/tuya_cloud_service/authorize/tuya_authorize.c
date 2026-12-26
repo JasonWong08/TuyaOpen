@@ -33,6 +33,10 @@
 #include "tal_log.h"
 #include "tal_cli.h"
 #include "tal_kv.h"
+#if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
+#include "tal_wifi.h"
+#include <stdio.h>
+#endif
 
 /*============================ MACROS ========================================*/
 #define KVKEY_TYOPEN_UUID    "UUID_TUYAOPEN"
@@ -46,6 +50,7 @@
 static void cli_authorize(int argc, char *argv[]);
 static void cli_authorize_read(int argc, char *argv[]);
 static void cli_authorize_reset(int argc, char *argv[]);
+static void cli_read_mac(int argc, char *argv[]);
 
 /*============================ LOCAL VARIABLES ===============================*/
 static char UUID_BUF[UUID_LENGTH + 1] = {0};
@@ -66,6 +71,11 @@ static const cli_cmd_t s_cli_cmd[] = {
         .name = "auth-reset",
         .help = "Reset authorization information",
         .func = cli_authorize_reset,
+    },
+    {
+        .name = "read_mac",
+        .help = "Read device MAC address",
+        .func = cli_read_mac,
     },
 };
 
@@ -212,4 +222,23 @@ static void cli_authorize_reset(int argc, char *argv[])
     } else {
         tal_cli_echo("Authorization reset failure.");
     }
+}
+
+static void cli_read_mac(int argc, char *argv[])
+{
+#if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
+    NW_MAC_S mac_s = {0};
+    char mac_buf[32];
+
+    if (OPRT_OK != tal_wifi_get_mac(WF_STATION, &mac_s)) {
+        tal_cli_echo("Failed to get MAC address.");
+        return;
+    }
+
+    snprintf(mac_buf, sizeof(mac_buf), "mac: %02x:%02x:%02x:%02x:%02x:%02x", mac_s.mac[0], mac_s.mac[1],
+             mac_s.mac[2], mac_s.mac[3], mac_s.mac[4], mac_s.mac[5]);
+    tal_cli_echo(mac_buf);
+#else
+    tal_cli_echo("Failed to get MAC address.");
+#endif
 }
