@@ -1,0 +1,216 @@
+diff --git a/crates/tyutool-core/src/authorize.rs b/crates/tyutool-core/src/authorize.rs
+--- a/crates/tyutool-core/src/authorize.rs
++++ b/crates/tyutool-core/src/authorize.rs
+@@ -2935,6 +2935,8 @@
+     /// UUID from `auth-read`, or `None` when the device is un-authorized
+     /// (including the placeholder `"uuidxxxxxxxxxxxxxxxx"`).
+     pub uuid: Option<String>,
++    /// An explicit placeholder is distinct from no parseable auth-read reply.
++    pub placeholder: bool,
+ }
+ 
+ /// Open a serial connection to `port`, reset the device, and read its MAC
+@@ -3029,10 +3031,14 @@
+         auth.as_ref().is_some_and(|(u, _)| u != PLACEHOLDER_UUID)
+     );
+ 
+-    // Filter out the "un-authorized" placeholder UUID
++    let placeholder = auth.as_ref().is_some_and(|(u, _)| u == PLACEHOLDER_UUID);
+     let uuid = auth.filter(|(u, _)| u != PLACEHOLDER_UUID).map(|(u, _)| u);
+ 
+-    Ok(ReadAuthProbeResult { mac: mac_opt, uuid })
++    Ok(ReadAuthProbeResult {
++        mac: mac_opt,
++        uuid,
++        placeholder,
++    })
+ }
+ 
+ // ── Unit tests ────────────────────────────────────────────────────────────
+diff --git a/src-tauri/src/batch.rs b/src-tauri/src/batch.rs
+--- a/src-tauri/src/batch.rs
++++ b/src-tauri/src/batch.rs
+@@ -486,6 +486,7 @@
+                             "step": "done",
+                             "mac":  r.mac,
+                             "uuid": r.uuid,
++                            "placeholder": r.placeholder,
+                         }),
+                     );
+                     log::info!(
+diff --git a/src/features/batch-flash-auth/types.ts b/src/features/batch-flash-auth/types.ts
+--- a/src/features/batch-flash-auth/types.ts
++++ b/src/features/batch-flash-auth/types.ts
+@@ -141,8 +141,9 @@
+ export interface BatchAuthReadProgressEvent {
+   port: string;
+   step: "done" | "failed" | "cancelled";
+-  mac?: string;
+-  uuid?: string;
++  mac?: string | null;
++  uuid?: string | null;
++  placeholder?: boolean;
+   error?: string;
+ }
+ 
+diff --git a/src/stores/batch-flash-auth.ts b/src/stores/batch-flash-auth.ts
+--- a/src/stores/batch-flash-auth.ts
++++ b/src/stores/batch-flash-auth.ts
+@@ -1229,15 +1229,15 @@
+     const { port, step } = ev;
+     if (!findSlot(port)) return;
+     if (step === "done") {
++      // The read-only UUID probe is independent of read_mac on legacy boards.
++      const uuid = ev.uuid?.trim() || undefined;
++      const unknown = chipId.value === "esp32s3" && !uuid && !ev.placeholder;
+       updateSlot(port, {
+         status: "idle",
+-        mac: ev.mac,
+-        authUuid: ev.uuid,
+-        isAuthorized: typeof ev.uuid === "string",
+-        readError:
+-          !ev.mac && chipId.value === "esp32s3"
+-            ? t("batchFlashAuth.staMissing")
+-            : undefined,
++        mac: ev.mac?.trim() || undefined,
++        authUuid: uuid,
++        isAuthorized: unknown ? undefined : !!uuid,
++        readError: unknown ? t("batchFlashAuth.slot.probeUnknown") : undefined,
+       });
+     } else if (step === "failed") {
+       updateSlot(port, {
+@@ -1245,10 +1245,16 @@
+         mac: undefined,
+         authUuid: undefined,
+         isAuthorized: undefined,
+-        readError: ev.error,
++        readError: ev.error || t("batchFlashAuth.slot.readError"),
+       });
+     } else if (step === "cancelled") {
+-      updateSlot(port, { status: "idle" });
++      updateSlot(port, {
++        status: "idle",
++        mac: undefined,
++        authUuid: undefined,
++        isAuthorized: undefined,
++        readError: undefined,
++      });
+     }
+     // The read probe opens the port transiently; release it now that the
+     // probe is over (done/failed/cancelled are all terminal for the probe).
+diff --git a/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.vue b/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.vue
+--- a/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.vue
++++ b/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.vue
+@@ -371,6 +371,10 @@
+         >{{ portSlot.mac }}</span
+       >
+       <span
++        v-if="portSlot.status === 'idle' && portSlot.authUuid && portSlot.isAuthorized"
++        class="shrink-0 text-xs text-[var(--ty-success)]"
++      >{{ t("batchFlashAuth.slot.probeAuthorized") }}</span>
++      <span
+         v-if="portSlot.authUuid"
+         class="min-w-0 truncate font-mono text-xs text-[var(--ty-text-muted)]"
+         :title="portSlot.authUuid"
+@@ -381,6 +385,10 @@
+         class="shrink-0 text-xs text-[var(--ty-text-muted)]"
+         >{{ t("batchFlashAuth.slot.notAuthorized") }}</span
+       >
++      <span
++        v-if="portSlot.status === 'idle' && portSlot.authUuid && !portSlot.mac"
++        class="shrink-0 text-xs text-[var(--ty-text-muted)]"
++      >{{ t("batchFlashAuth.slot.probeNoMac") }}</span>
+       <button
+         v-if="portSlot.excelError"
+         type="button"
+diff --git a/src/locales/en.json b/src/locales/en.json
+--- a/src/locales/en.json
++++ b/src/locales/en.json
+@@ -1132,6 +1132,9 @@
+       "read": "Read",
+       "readHint": "Read MAC and auth status",
+       "notAuthorized": "Not authorized",
++      "probeAuthorized": "Authorized",
++      "probeNoMac": "MAC unavailable",
++      "probeUnknown": "Authorization status unknown",
+       "readError": "Read failed",
+       "cancelledAfterWriteBadge": "Authorization state uncertain",
+       "cancelledAfterWriteLabel": "The auth command may or may not have been sent; the write is unverified. KV is overwritable, OTP is permanent. Physically isolate this device for manual verification.",
+diff --git a/src/locales/zh-CN.json b/src/locales/zh-CN.json
+--- a/src/locales/zh-CN.json
++++ b/src/locales/zh-CN.json
+@@ -1132,6 +1132,9 @@
+       "read": "读取",
+       "readHint": "读取 MAC 和授权状态",
+       "notAuthorized": "未授权",
++      "probeAuthorized": "已授权",
++      "probeNoMac": "MAC 未读取",
++      "probeUnknown": "无法确认授权状态",
+       "readError": "读取失败",
+       "cancelledAfterWriteBadge": "授权写入状态不确定",
+       "cancelledAfterWriteLabel": "授权命令可能已发往设备，也可能尚未发送；写入结果未经验证。KV 可覆盖、OTP 永久写入。请物理隔离并人工核查。",
+diff --git a/src/stores/batch-flash-auth.test.ts b/src/stores/batch-flash-auth.test.ts
+--- a/src/stores/batch-flash-auth.test.ts
++++ b/src/stores/batch-flash-auth.test.ts
+@@ -11,6 +11,38 @@
+   isTauriRuntime: () => false,
+   getRuntime: () => "web",
+ }));
++
++it("keeps legacy UUID probes independent of MAC, port and prior results", () => {
++  setActivePinia(createPinia());
++  const store = useBatchFlashAuthStore();
++  store.chipId = "esp32s3";
++  store.addPorts(["COM3", "COM4"]);
++  const [a, b] = store.slots;
++  const uuid = "12345678901234567890";
++  const done = { port: a.port, step: "done" } as const;
++  store.handleReadProgress({ ...done, uuid, mac: "02:00:00:00:00:01" });
++  expect(a.mac).toBe("02:00:00:00:00:01");
++  store.handleReadProgress({ ...done, uuid, mac: null });
++  expect(a.status).toBe("idle");
++  expect(a.authUuid).toBe(uuid);
++  expect(a.isAuthorized).toBe(true);
++  expect(a.mac).toBeUndefined();
++  expect(a.readError).toBeUndefined();
++  store.handleReadProgress({ port: b.port, step: "failed", error: "timeout" });
++  expect(b.readError).toBe("timeout");
++  expect(a.authUuid).toBe(uuid);
++  store.handleReadProgress({ ...done, uuid: null, placeholder: true });
++  expect(a.isAuthorized).toBe(false);
++  expect(a.readError).toBeUndefined();
++  store.handleReadProgress({ ...done, uuid: null });
++  expect(a.isAuthorized).toBeUndefined();
++  expect(a.readError).toBeTruthy();
++  store.handleReadProgress({ ...done, uuid });
++  expect(a.readError).toBeUndefined();
++  store.handleReadProgress({ port: a.port, step: "cancelled" });
++  expect(a.authUuid).toBeUndefined();
++  store.cleanup();
++});
+ 
+ describe("OTP storage coupling", () => {
+   beforeEach(() => setActivePinia(createPinia()));
+diff --git a/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.test.ts b/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.test.ts
+--- a/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.test.ts
++++ b/src/features/batch-flash-auth/components/BatchFlashAuthSlotRow.test.ts
+@@ -33,6 +33,19 @@
+ }
+ 
+ import Row from "./BatchFlashAuthSlotRow.vue";
++it("shows an authorized UUID without treating a missing MAC as an error", () => {
++  const authUuid = "12345678901234567890";
++  mount(Row, {
++    portSlot: {
++      port: "COM31", status: "idle", progress: 0, currentPhase: "",
++      authUuid, isAuthorized: true,
++    },
++  });
++  expect(host.textContent).toContain(en.batchFlashAuth.slot.probeAuthorized);
++  expect(host.textContent).toContain(authUuid);
++  expect(host.textContent).toContain(en.batchFlashAuth.slot.probeNoMac);
++  expect(host.textContent).not.toContain(en.batchFlashAuth.slot.readError);
++});
+ it("exposes no-code retry with its configuration reason and blocks quarantine retry", async () => {
+   const retry = vi.fn();
+   const slot = reactive({
