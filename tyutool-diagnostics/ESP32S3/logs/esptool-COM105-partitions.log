@@ -1,0 +1,16 @@
+Connecting...
+Detecting chip type... ESP32-S3
+Uploading stub...
+Running stub...
+Stub running...
+boot 0x0 True
+partition 0x8000 True
+nvs 0x9000 False
+4370 0x9000 0xa97b
+otadata 0xd000 False
+12 0xd000 0xd01f
+phy 0xf000 True
+ota0 0x10000 True
+ota1 0x690000 True
+model 0xd10000 True
+Hard resetting via RTS pin...

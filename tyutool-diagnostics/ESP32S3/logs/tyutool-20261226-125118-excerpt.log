@@ -1,0 +1,6 @@
+[2026-12-26][12:54:33][INFO][tyutool_core::registry] run_job: equivalent CLI command: tyutool write -d esp32s3 -p COM105 -b 460800 -s 0x00000000 --end 0x00FFFFFF -f your_chat_bot_QIO_20261126_2342.bin
+[2026-12-26][12:54:33][INFO][tyutool_core::plugins::esp::common] ESP connect: reset strategy DefaultReset (vid=0x303a, pid=0x1001)
+[2026-12-26][12:54:33][INFO][espflash::flasher] Using flash stub
+[2026-12-26][12:54:33][INFO][tyutool_core::plugins::esp::common] Switching baud rate to 460800
+[2026-12-26][12:54:33][INFO][tyutool_core::plugins::esp::common] Flashing 15900843 bytes at 0x00000000
+[2026-12-26][12:54:56][ERROR][tyutool_core::registry] run_job: port=COM105 failed after 23.0s: Error while connecting to device

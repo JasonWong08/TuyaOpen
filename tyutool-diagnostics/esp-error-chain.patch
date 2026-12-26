@@ -1,0 +1,278 @@
+--- a/crates/tyutool-core/src/plugins/esp/common.rs
++++ b/crates/tyutool-core/src/plugins/esp/common.rs
+@@ -117,7 +117,22 @@
+ 
+ // ── Error conversion ─────────────────────────────────────────────────────────
+ 
+-fn esp_err(e: espflash::Error) -> FlashError {
++// Keep the operator-facing message short. Debug retains enum variants
++// even when espflash does not expose a nested error through source().
++fn error_details(error: &dyn std::error::Error) -> String {
++    use std::fmt::Write as _;
++
++    let mut details = format!("error={error} debug={error:?}");
++    let mut source = error.source();
++    while let Some(cause) = source {
++        let _ = write!(details, " caused_by={cause} ({cause:?})");
++        source = cause.source();
++    }
++    details
++}
++
++fn esp_err(port: &str, stage: &str, e: espflash::Error) -> FlashError {
++    log::error!("ESP port={port} stage={stage} {}", error_details(&e));
+     FlashError::Plugin(e.to_string())
+ }
+ 
+@@ -170,11 +185,13 @@
+ /// attach our own guidance here and surface it to the user via
+ /// `FlashEvent::Warning`. Non-connection variants keep espflash's own message.
+ fn map_connect_error(
++    port: &str,
+     e: espflash::Error,
+     def: &EspChipDef,
+     progress: &dyn Fn(FlashEvent),
+ ) -> FlashError {
+     use espflash::Error as E;
++    log::error!("ESP port={port} stage=connect {}", error_details(&e));
+     match e {
+         E::Connection(_) => {
+             let guidance = format!(
+@@ -182,7 +199,6 @@
+                  (hold BOOT/GPIO0 while tapping RESET), then re-check the cable and port",
+                 def.id
+             );
+-            log::error!("ESP connect failed for {}: {e:#?}", def.id);
+             progress(FlashEvent::Warning {
+                 message: guidance.clone(),
+             });
+@@ -191,7 +207,7 @@
+         E::ChipMismatch(expected, got) => FlashError::Plugin(format!(
+             "chip mismatch: selected {expected} but device reports {got}; pick the matching chip"
+         )),
+-        other => esp_err(other),
++        other => FlashError::Plugin(other.to_string()),
+     }
+ }
+ 
+@@ -234,7 +250,10 @@
+     let serial = serialport::new(&job.port, 115_200)
+         .timeout(Duration::from_millis(500))
+         .open_native()
+-        .map_err(|e| FlashError::Plugin(format!("cannot open port {}: {e}", job.port)))?;
++        .map_err(|e| {
++            log::error!("ESP port={} stage=open {}", job.port, error_details(&e));
++            FlashError::Plugin(format!("cannot open port {}: {e}", job.port))
++        })?;
+ 
+     // NoResetNoStub: espflash applies the ResetAfterOperation on its own at the
+     // end of write_bins_to_flash (Esp32Target::finish → reset_after). With
+@@ -266,7 +285,7 @@
+         None,           // baud — will change after stub loads if needed
+     ) {
+         Ok(f) => f,
+-        Err(e) => return Err(map_connect_error(e, def, progress)),
++        Err(e) => return Err(map_connect_error(&job.port, e, def, progress)),
+     };
+ 
+     // Log device information
+@@ -279,7 +298,7 @@
+             });
+         }
+         Err(e) => {
+-            log::warn!("Failed to read ESP device info: {}", e);
++            log::warn!("ESP port={} stage=device_info {}", job.port, error_details(&e));
+         }
+     }
+ 
+@@ -287,7 +306,9 @@
+     let target_baud = job.baud_rate.max(115_200);
+     if target_baud > 115_200 {
+         log::info!("Switching baud rate to {}", target_baud);
+-        flasher.change_baud(target_baud).map_err(esp_err)?;
++        flasher
++            .change_baud(target_baud)
++            .map_err(|e| esp_err(&job.port, "change_baud", e))?;
+     }
+ 
+     if cancel.load(Ordering::Relaxed) {
+@@ -326,7 +347,7 @@
+         log::info!("Soft-resetting ESP device via RTC watchdog to exit the flasher stub");
+         std::thread::sleep(Duration::from_millis(100));
+         if let Err(e) = soft_reset_via_wdt(&mut flasher, def.chip) {
+-            log::warn!("ESP RTC watchdog soft reset failed: {e}");
++            log::warn!("ESP port={} stage=watchdog_reset {}", job.port, error_details(&e));
+         }
+         std::thread::sleep(Duration::from_millis(200));
+     }
+@@ -341,7 +362,7 @@
+     // NoResetNoStub (see Connection::new above).
+     log::info!("Resetting ESP device to exit download mode");
+     if let Err(e) = flasher.connection().reset() {
+-        log::warn!("ESP reset after operation failed: {e}");
++        log::warn!("ESP port={} stage=reset {}", job.port, error_details(&e));
+         progress(FlashEvent::Warning {
+             message: "could not reset the device after the operation; \
+                       power-cycle or reset it manually before authorizing"
+@@ -464,7 +485,16 @@
+         let mut cb = ProgressAdapter::new(progress, 0, 100);
+         flasher
+             .write_bin_to_flash(flash_addr, &firmware, &mut cb)
+-            .map_err(esp_err)?;
++            .map_err(|e| {
++                let stage = format!(
++                    "write segment={}/{} address=0x{flash_addr:08X} bytes={} baud={}",
++                    i + 1,
++                    total_segments,
++                    firmware.len(),
++                    job.baud_rate.max(115_200)
++                );
++                esp_err(&job.port, &stage, e)
++            })?;
+ 
+         log::info!(
+             "Flash write complete for segment {}/{}",
+@@ -530,7 +560,9 @@
+                 phase: FlashPhase::Erase,
+             });
+             progress(FlashEvent::Percent { value: 10 });
+-            flasher.erase_region(aligned_start, size).map_err(esp_err)?;
++            flasher
++                .erase_region(aligned_start, size)
++                .map_err(|e| esp_err(&job.port, "erase_region", e))?;
+         }
+         _ => {
+             log::info!("Erasing all flash");
+@@ -538,7 +570,9 @@
+                 phase: FlashPhase::Erase,
+             });
+             progress(FlashEvent::Percent { value: 10 });
+-            flasher.erase_flash().map_err(esp_err)?;
++            flasher
++                .erase_flash()
++                .map_err(|e| esp_err(&job.port, "erase_flash", e))?;
+         }
+     }
+ 
+@@ -594,7 +628,7 @@
+     // replicate its block-read loop here using the public connection() API to
+     // emit per-block progress updates (10 % → 90 %).
+     read_flash_with_progress(
+-        flasher, read_start, size, 0x1000, 64, file_path, cancel, progress,
++        &job.port, flasher, read_start, size, 0x1000, 64, file_path, cancel, progress,
+     )?;
+ 
+     log::info!("Read complete");
+@@ -610,6 +644,7 @@
+ /// Progress advances linearly from `pct_start` (10 %) to `pct_end` (90 %).
+ #[allow(clippy::too_many_arguments)]
+ fn read_flash_with_progress(
++    port: &str,
+     flasher: &mut Flasher,
+     offset: u32,
+     size: u32,
+@@ -626,6 +661,7 @@
+     use espflash::Error as EspError;
+     use md5::{Digest as _, Md5};
+ 
++    let read_err = |e| esp_err(port, "read", e);
+     const PCT_START: u64 = 10;
+     const PCT_END: u64 = 90;
+ 
+@@ -642,7 +678,7 @@
+                 max_in_flight,
+             })
+         })
+-        .map_err(esp_err)?;
++        .map_err(read_err)?;
+ 
+     // Read blocks until we have the full image.
+     while data.len() < size as usize {
+@@ -653,16 +689,16 @@
+         let response = flasher
+             .connection()
+             .read_flash_response()
+-            .map_err(esp_err)?;
++            .map_err(read_err)?;
+         let chunk: Vec<u8> = match response {
+-            Some(resp) => resp.value.try_into().map_err(esp_err)?,
+-            None => return Err(esp_err(EspError::IncorrectResponse)),
++            Some(resp) => resp.value.try_into().map_err(read_err)?,
++            None => return Err(read_err(EspError::IncorrectResponse)),
+         };
+ 
+         data.extend_from_slice(&chunk);
+ 
+         if data.len() < size as usize && chunk.len() < block_size as usize {
+-            return Err(esp_err(EspError::CorruptData(
++            return Err(read_err(EspError::CorruptData(
+                 block_size as usize,
+                 chunk.len(),
+             )));
+@@ -677,30 +713,30 @@
+         flasher
+             .connection()
+             .write_raw(data.len() as u32)
+-            .map_err(esp_err)?;
++            .map_err(read_err)?;
+     }
+ 
+     if data.len() > size as usize {
+-        return Err(esp_err(EspError::ReadMoreThanExpected));
++        return Err(read_err(EspError::ReadMoreThanExpected));
+     }
+ 
+     // Read and verify the trailing MD5 digest sent by the stub.
+     let response = flasher
+         .connection()
+         .read_flash_response()
+-        .map_err(esp_err)?;
++        .map_err(read_err)?;
+     let digest: Vec<u8> = match response {
+-        Some(resp) => resp.value.try_into().map_err(esp_err)?,
+-        None => return Err(esp_err(EspError::IncorrectResponse)),
++        Some(resp) => resp.value.try_into().map_err(read_err)?,
++        None => return Err(read_err(EspError::IncorrectResponse)),
+     };
+ 
+     if digest.len() != 16 {
+-        return Err(esp_err(EspError::IncorrectDigestLength(digest.len())));
++        return Err(read_err(EspError::IncorrectDigestLength(digest.len())));
+     }
+ 
+     let checksum_md5 = Md5::digest(&data);
+     if digest != checksum_md5[..] {
+-        return Err(esp_err(EspError::DigestMismatch(
++        return Err(read_err(EspError::DigestMismatch(
+             digest,
+             checksum_md5.to_vec(),
+         )));
+@@ -722,6 +758,28 @@
+ mod tests {
+     use super::*;
+     use std::cell::RefCell;
++
++    #[test]
++    fn error_details_preserve_nested_causes() {
++        #[derive(Debug, thiserror::Error)]
++        #[error("wrapper")]
++        struct Wrapper(#[source] Box<dyn std::error::Error>);
++
++        let root = std::io::Error::from(std::io::ErrorKind::TimedOut);
++        let error = Wrapper(Box::new(Wrapper(Box::new(root))));
++        let details = error_details(&error);
++        assert!(details.starts_with("error=wrapper debug="));
++        assert_eq!(details.matches("caused_by=").count(), 2);
++        assert!(details.contains("TimedOut"));
++    }
++
++    #[test]
++    fn esp_error_keeps_operator_message() {
++        let error = espflash::Error::IncorrectResponse;
++        let expected = error.to_string();
++        let result = esp_err("COM105", "read", error);
++        assert!(matches!(result, FlashError::Plugin(message) if message == expected));
++    }
+ 
+     fn usb_info(vid: u16, pid: u16) -> UsbPortInfo {
+         UsbPortInfo {

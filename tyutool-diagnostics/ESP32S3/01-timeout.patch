@@ -1,0 +1,114 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,6 @@
+ [workspace]
+ resolver = "2"
++exclude = ["vendor/espflash"]
+ members = [
+     "crates/tyutool-core",
+     "crates/tyutool-cli",
+@@ -21,3 +22,6 @@
+ # files" above meant its own three members; more members, same semantics.
+ [workspace.package]
+ version = "3.2.10"
++
++[patch.crates-io]
++espflash = { path = "vendor/espflash" }
+--- a/vendor/espflash/src/target/flash_target/esp32.rs
++++ b/vendor/espflash/src/target/flash_target/esp32.rs
+@@ -35,6 +35,7 @@
+     verify: bool,
+     skip: bool,
+     need_flash_end: bool,
++    pending_write: std::time::Duration,
+ }
+ 
+ impl Esp32Target {
+@@ -53,6 +54,7 @@
+             verify,
+             skip,
+             need_flash_end: false,
++            pending_write: std::time::Duration::ZERO,
+         }
+     }
+ }
+@@ -209,6 +211,8 @@
+         // decode the chunks to see how much data the device will have to save
+         let mut decoder = ZlibDecoder::new(Vec::new());
+         let mut decoded_size = 0;
++        let pipelined = self.use_stub && self.chip == Chip::Esp32s3 && use_compression;
++        self.pending_write = std::time::Duration::ZERO;
+ 
+         for (i, block) in chunks.enumerate() {
+             if use_compression {
+@@ -217,18 +221,30 @@
+                 let size = decoder.get_ref().len() - decoded_size;
+                 decoded_size = decoder.get_ref().len();
+ 
+-                connection.with_timeout(
+-                    CommandType::FlashDeflData.timeout_for_size(size as u32),
+-                    |connection| {
+-                        connection.command(Command::FlashDeflData {
+-                            sequence: i as u32,
+-                            pad_to: 0,
+-                            pad_byte: 0xff,
+-                            data: block,
+-                        })?;
+-                        Ok(())
+-                    },
+-                )?;
++                // The stub ACKs receipt before writing. The next command may
++                // wait for this block to finish, including long runs of 0xff.
++                let current = CommandType::FlashDeflData.timeout_for_size(size as u32);
++                let timeout = current.max(self.pending_write);
++                let started = std::time::Instant::now();
++                let result = connection.with_timeout(timeout, |connection| {
++                    connection.command(Command::FlashDeflData {
++                        sequence: i as u32,
++                        pad_to: 0,
++                        pad_byte: 0xff,
++                        data: block,
++                    })?;
++                    Ok(())
++                });
++                if pipelined && (result.is_err() || timeout.as_secs() > 10 || started.elapsed().as_secs() >= 5) {
++                    log::info!(
++                        "S3-ACK-v1 base={addr:#x} seq={i} decoded={size} prev_ms={} wait_ms={} elapsed_ms={} result={result:?}",
++                        self.pending_write.as_millis(), timeout.as_millis(), started.elapsed().as_millis()
++                    );
++                }
++                result?;
++                if pipelined {
++                    self.pending_write = current;
++                }
+             } else {
+                 connection.with_timeout(
+                     CommandType::FlashData.timeout_for_size(block.len() as u32),
+@@ -250,7 +266,8 @@
+         if self.verify {
+             progress.verifying();
+             let flash_checksum_md5: u128 = connection.with_timeout(
+-                CommandType::FlashMd5.timeout_for_size(segment.data.len() as u32),
++                CommandType::FlashMd5.timeout_for_size(segment.data.len() as u32)
++                    .saturating_add(self.pending_write),
+                 |connection| {
+                     connection
+                         .command(Command::FlashMd5 {
+@@ -261,6 +278,7 @@
+                 },
+             )?;
+ 
++            self.pending_write = std::time::Duration::ZERO;
+             if checksum_md5[..] != flash_checksum_md5.to_be_bytes() {
+                 return Err(Error::VerifyFailed);
+             }
+@@ -285,7 +303,8 @@
+                 // FLASH_DEFL_END can race with response handling on some
+                 // ESP32-P4 revisions/stubs, while the command's non-reboot path
+                 // just exits flash mode.
+-                connection.with_timeout(CommandType::FlashDeflEnd.timeout(), |connection| {
++                let timeout = CommandType::FlashDeflEnd.timeout().max(self.pending_write);
++                connection.with_timeout(timeout, |connection| {
+                     connection.command(Command::FlashDeflEnd { reboot: false })
+                 })
+             } else {

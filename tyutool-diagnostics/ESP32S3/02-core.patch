@@ -1,0 +1,33 @@
+--- a/crates/tyutool-core/src/plugins/esp/common.rs
++++ b/crates/tyutool-core/src/plugins/esp/common.rs
+@@ -61,9 +61,7 @@
+             phase: FlashPhase::Verify,
+         });
+         // Reset so Verify emits an independent 0-100% range, not a continuation
+-        // of Write's range.  NOTE: espflash is called with verify=false (see
+-        // Flasher::connect below), so verifying() is currently unreachable.
+-        // The reset is kept as a safety net in case verify is enabled in future.
++        // of Write's range. ESP32-S3 now verifies before reset.
+         self.pct_start = 0;
+         self.pct_end = 100;
+         self.total = 1;
+@@ -260,7 +258,7 @@
+     let mut flasher = match Flasher::connect(
+         conn,
+         true,           // use_stub — loads RAM stub for faster flash ops
+-        false,          // verify — we do our own progress reporting
++        def.chip == Chip::Esp32s3, // verify S3 before resetting
+         false,          // skip
+         Some(def.chip), // expected chip; mismatch → error
+         None,           // baud — will change after stub loads if needed
+@@ -272,6 +270,10 @@
+     // Log device information
+     match flasher.device_info() {
+         Ok(info) => {
++            log::info!(
++                "S3-ACK-v1 port={} chip={} flash_bytes={} stub_requested=true",
++                job.port, info.chip, info.flash_size.size()
++            );
+             progress(FlashEvent::Milestone {
+                 milestone: FlashMilestone::Connected {
+                     chip_info: Some(format!("{} (revision {:?})", info.chip, info.revision)),
