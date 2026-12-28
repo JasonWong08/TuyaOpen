@@ -515,20 +515,33 @@ extern size_t heap_caps_get_free_size(uint32_t caps);
 extern size_t heap_caps_get_minimum_free_size(uint32_t caps);
 extern size_t heap_caps_get_largest_free_block(uint32_t caps);
 
-/* Capability bit for 8-bit-accessible DRAM, consistent with esp-idf esp_heap_caps.h */
+/* Capability bits from esp-idf esp_heap_caps.h. 0x8 is DMA, not 8-bit DRAM. */
 #ifndef MALLOC_CAP_8BIT
-#define MALLOC_CAP_8BIT 0x00000008U
+#define MALLOC_CAP_8BIT 0x00000004U
+#endif
+#ifndef MALLOC_CAP_DMA
+#define MALLOC_CAP_DMA 0x00000008U
+#endif
+#ifndef MALLOC_CAP_SPIRAM
+#define MALLOC_CAP_SPIRAM 0x00000400U
+#endif
+#ifndef MALLOC_CAP_INTERNAL
+#define MALLOC_CAP_INTERNAL 0x00000800U
 #endif
 #endif /* PLATFORM_ESP32 */
 
 static void __printf_heap_tm_cb(TIMER_ID timer_id, void *arg)
 {
 #ifdef PLATFORM_ESP32
-    size_t free_now = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-    size_t min_ever = heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
-    size_t largest  = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    PR_INFO("Heap: free=%-6u  min_ever=%-6u  largest_block=%-6u", (unsigned)free_now, (unsigned)min_ever,
-            (unsigned)largest);
+    size_t int_free    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t int_min     = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t int_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t dma_free    = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    size_t dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+    size_t psram_free  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+
+    PR_INFO("Heap: int=%u/%u/%u dma=%u/%u psram=%u", (unsigned)int_free, (unsigned)int_min, (unsigned)int_largest,
+            (unsigned)dma_free, (unsigned)dma_largest, (unsigned)psram_free);
 #else
     PR_INFO("Heap: free=%d", tal_system_get_free_heap_size());
 #endif

@@ -1,0 +1,89 @@
+ESP32-S3 固件上传配置
+工程: TuyaOpen / your_chat_bot
+板型: AI_BOARD
+日期: 2026-12-24
+
+说明
+- 本次成功写入使用合并镜像，从地址 0x0 一次写入。
+- 产物文件名带 QIO，实际烧录模式是 DIO。
+- Flash 容量按 16MB 配置和烧录。
+
+一、芯片探测结果
+芯片: ESP32-S3 (QFN56), revision v0.2
+MAC: 1c:db:d4:49:d7:58
+晶振: 40 MHz
+USB: USB-Serial/JTAG
+PSRAM: 内置 8MB, AP_3v3
+Flash 厂商 / 型号: ef / 4018
+探测到的 Flash 容量: 16MB
+eFuse Flash 类型: quad, 4 根数据线
+Flash 电压: 3.3V
+
+二、实际上传参数
+工具: esptool.py v4.12.0
+目标芯片: esp32s3
+烧录波特率: 921600
+连接前复位: default_reset
+结束后复位: hard_reset
+Stub: 使用
+Flash 模式: DIO
+Flash 频率: 80 MHz
+Flash 大小: 16MB
+写入起始地址: 0x0
+镜像文件: apps/tuya.ai/your_chat_bot/.build/bin/your_chat_bot_QIO_1.0.0.bin
+镜像大小: 15900843 字节
+SHA256: 1e8e1467cabd72befb0eff143369186495fd34e919d254798cfd061f93b7f2a2
+擦除范围: 0x00000000 到 0x00f2afff
+压缩后写入: 2753725 字节
+校验: Hash of data verified
+
+完整命令:
+esptool.py --chip esp32s3 -b 921600 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m 0x0 your_chat_bot_QIO_1.0.0.bin
+
+工程 flasher_args.json:
+--flash_mode dio --flash_freq 80m --flash_size 16MB
+
+三、工程与镜像头
+板型: AI_BOARD
+平台: ESP32 / esp32s3
+工程 Flash 配置: CONFIG_PLATFORM_FLASHSIZE_16M=y
+工程 Flash 配置: CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+工程 Flash 模式: CONFIG_ESPTOOLPY_FLASHMODE="dio"
+工程 Flash 频率: CONFIG_ESPTOOLPY_FLASHFREQ="80m"
+镜像头 SPI 模式: DIO
+镜像头容量/频率: 0x4f, 即 16MB / 80 MHz
+镜像 chip id: 9, 对应 ESP32-S3
+CPU 默认频率: 160 MHz
+PSRAM 配置: Octal, 80 MHz
+控制台: USB Serial/JTAG
+串口监视波特率: 115200
+Secure Boot: 关闭
+Flash Encryption: 关闭
+固件版本: 1.0.0
+固件日期: 20261127
+连接前复位配置: default_reset
+结束后复位配置: hard_reset
+
+四、分区表
+分区表偏移: 0x8000
+
+名称          类型         偏移        大小
+nvs           data/nvs     0x9000      0x4000
+otadata       data/ota     0xd000      0x2000
+phy_init      data/phy     0xf000      0x1000
+ota_0         app          0x10000     0x680000
+ota_1         app          0x690000    0x680000
+model         data/spiffs  0xD10000    0x2B0000
+tuya          data/0xAA    0xFC0000    0x3C000
+factory_nvs   data/nvs     0xFFC000    0x4000
+
+五、分文件烧录地址
+如果按 IDF 分文件烧录:
+bootloader: 0x0
+partition table: 0x8000
+otadata: 0xd000
+app: 0x10000
+srmodels: 0xd10000
+
+分文件命令参数:
+esptool.py --chip esp32s3 -b 921600 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m 0x0 bootloader.bin 0x8000 partition-table.bin 0xd000 ota_data_initial.bin 0x10000 your_chat_bot.bin 0xd10000 srmodels.bin

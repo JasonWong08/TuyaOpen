@@ -80,6 +80,7 @@ static int              s_fb_h;
 static bool             s_ready;
 static MUTEX_HANDLE     s_draw_mu;
 #if CUTE_EYE_PANEL
+static uint8_t             *s_dma_buf;
 static bool                s_panel_ready;
 static bool                s_panel_tried;
 static bool                s_anim_on;
@@ -153,11 +154,17 @@ static bool cute_eye_spi_bytes(const void *data, int nbytes)
     while (nbytes > 0) {
         spi_transaction_t tx;
         int               n = nbytes > CUTE_EYE_SPI_CHUNK ? CUTE_EYE_SPI_CHUNK : nbytes;
+        const void       *src = p;
         esp_err_t         err;
 
+        /* SPI DMA cannot read the PSRAM framebuffer. Bounce each chunk through internal RAM. */
+        if (s_dma_buf) {
+            memcpy(s_dma_buf, p, (size_t)n);
+            src = s_dma_buf;
+        }
         memset(&tx, 0, sizeof(tx));
         tx.length    = (size_t)n * 8;
-        tx.tx_buffer = p;
+        tx.tx_buffer = src;
         /* Queue the transfer and wait. Polling spins and stalls the other core's SPI ISR. */
         err = spi_device_transmit(s_spi, &tx);
         if (err != ESP_OK) {
@@ -286,7 +293,7 @@ static bool cute_eye_panel_open(void)
     bus.sclk_io_num     = CUTE_EYE_PIN_SCLK;
     bus.quadwp_io_num   = -1;
     bus.quadhd_io_num   = -1;
-    bus.max_transfer_sz = CUTE_EYE_FB_W * CUTE_EYE_FB_H * (int)sizeof(uint16_t);
+    bus.max_transfer_sz = CUTE_EYE_SPI_CHUNK;
     err                 = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK) {
         PR_ERR("cute eye: SPI2 init failed (%d)", (int)err);
@@ -380,7 +387,14 @@ static void cute_eye_task(void *arg)
         }
     }
     for (;;) {
+        static uint32_t s_stack_log_ms;
+        uint32_t        now = cute_eye_now();
+
         cute_eye_render();
+        if (s_stack_log_ms == 0 || (uint32_t)(now - s_stack_log_ms) >= 5000u) {
+            s_stack_log_ms = now;
+            PR_INFO("cute eye: stack free %u", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        }
         vTaskDelay(pdMS_TO_TICKS(CUTE_EYE_FRAME_MS));
     }
 }
@@ -432,13 +446,24 @@ void cute_eye_init(void)
     s_fb_w = CUTE_EYE_FB_W;
     s_fb_h = CUTE_EYE_FB_H;
 #if CUTE_EYE_PANEL
-    s_fb = heap_caps_malloc((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    /* Keep the 25KB frame in PSRAM. SPI still needs a small internal DMA bounce buffer. */
+    s_fb = heap_caps_malloc((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_dma_buf = heap_caps_malloc(CUTE_EYE_SPI_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!s_dma_buf) {
+        PR_ERR("cute eye: DMA bounce buffer alloc failed");
+        if (s_fb) {
+            heap_caps_free(s_fb);
+            s_fb = NULL;
+        }
+        s_fb = heap_caps_malloc((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t),
+                                MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
 #endif
     if (!s_fb) {
         s_fb = tal_malloc((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t));
 #if CUTE_EYE_PANEL
         if (s_fb) {
-            PR_WARN("cute eye: framebuffer is not internal DMA memory");
+            PR_WARN("cute eye: framebuffer is not in PSRAM");
         }
 #endif
     }
@@ -446,6 +471,11 @@ void cute_eye_init(void)
         PR_ERR("cute eye: framebuffer alloc failed");
         return;
     }
+#if CUTE_EYE_PANEL
+    PR_NOTICE("cute eye: framebuffer %u bytes in PSRAM, DMA bounce %u bytes",
+              (unsigned)((size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t)),
+              (unsigned)(s_dma_buf ? CUTE_EYE_SPI_CHUNK : 0));
+#endif
     memset(s_fb, 0, (size_t)s_fb_w * (size_t)s_fb_h * sizeof(uint16_t));
     s_ready = true;
 #if CUTE_EYE_PANEL
