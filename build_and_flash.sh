@@ -38,7 +38,22 @@ cd "${APP_DIR}"
 export PYTHONUNBUFFERED=1
 
 find_firmware_bin() {
-    local src=""
+    local src="" config="${APP_DIR}/.build/cache/using.config" name version
+    # Prefer the active target when older versions are still present.
+    if [ -f "${config}" ]; then
+        name="$(sed -n 's/^CONFIG_PROJECT_NAME="\(.*\)"$/\1/p' "${config}")"
+        version="$(sed -n 's/^CONFIG_PROJECT_VERSION="\(.*\)"$/\1/p' "${config}")"
+        if [ -n "${name}" ] && [ -n "${version}" ]; then
+            src="${APP_DIR}/.build/bin/${name}_QIO_${version}.bin"
+            if [ ! -f "${src}" ]; then
+                src="${APP_DIR}/dist/${name}_${version}/${name}_QIO_${version}.bin"
+            fi
+            if [ -f "${src}" ]; then
+                printf '%s' "${src}"
+            fi
+            return 0
+        fi
+    fi
     if [ -d "${APP_DIR}/.build/bin" ]; then
         src="$(find "${APP_DIR}/.build/bin" -maxdepth 1 -type f -name '*_QIO_*.bin' | head -n 1 || true)"
     fi
@@ -72,62 +87,37 @@ dated_qio_bin_name() {
     printf '%s' "${dest}"
 }
 
+# Compare only the newest YYYYMMDD_HHMM copy in this directory.
 copy_firmware_bin() {
-    local stamp src base dest digest
-    stamp="${1:-$(date +%Y%m%d_%H%M)}"
-
-    src="$(find_firmware_bin)"
-    if [ -z "${src}" ]; then
-        echo "No *_QIO_*.bin found under ${APP_DIR}/.build/bin or dist" >&2
-        return 1
-    fi
-
-    base="$(basename "${src}")"
-    dest="$(dated_qio_bin_name "${base}" "${stamp}")"
-
-    cp -f "${src}" "${ROOT}/${dest}"
-    echo "Firmware copy: ${ROOT}/${dest}"
-}
-
-publish_firmware_to_petoispace() {
-    local src="$1"
-    local stamp="$2"
-    local base dated_base dest hist_dir digest existing
-
-    if [ -z "${src}" ] || [ ! -f "${src}" ]; then
-        return 0
-    fi
-    if [ ! -d "${PETOI_TUYA_FW_DIR}" ]; then
-        echo "PetoiSpace Tuya firmware dir not mounted, skip publish: ${PETOI_TUYA_FW_DIR}" >&2
-        return 0
-    fi
-
-    base="$(basename "${src}")"
-    case "${base}" in
-        your_chat_bot_QIO_*.bin) ;;
-        *)
-            echo "Skip PetoiSpace publish (unexpected bin name): ${base}" >&2
-            return 0
-            ;;
-    esac
-
-    stamp="${stamp:-$(date +%Y%m%d_%H%M)}"
-    dated_base="$(dated_qio_bin_name "${base}" "${stamp}")"
-    dest="${PETOI_TUYA_FW_DIR}/${dated_base}"
-    hist_dir="${PETOI_TUYA_FW_HIST_DIR}"
-    mkdir -p "${hist_dir}"
-    digest="$(firmware_bin_digest "${src}")"
-
-    for existing in "${PETOI_TUYA_FW_DIR}"/your_chat_bot_QIO_*.bin; do
-        if [ ! -f "${existing}" ]; then
-            continue
-        fi
-        if [ "$(firmware_bin_digest "${existing}")" = "${digest}" ]; then
-            echo "PetoiSpace firmware already up to date: ${existing}"
-            return 0
+    local src="$1" dir="$2" dated_base="$3" digest="$4"
+    local prefix="${dated_base%_????????_????.bin}" latest="" existing latest_digest
+    local LC_ALL=C
+    for existing in "${dir}/${prefix}_"????????_????.bin; do
+        [ -f "${existing}" ] || continue
+        [[ "${existing##*/}" =~ _[0-9]{8}_[0-9]{4}\.bin$ ]] || continue
+        if [[ "${existing}" > "${latest}" ]]; then
+            latest="${existing}"
         fi
     done
 
+    if [ -n "${latest}" ]; then
+        latest_digest="$(firmware_bin_digest "${latest}")"
+        if [ "${latest_digest}" = "${digest}" ]; then
+            echo "Firmware unchanged, skip copy: ${latest}"
+            return 0
+        fi
+    fi
+
+    if [ "${dir}" = "${PETOI_TUYA_FW_DIR}" ] && [ "${dir}" != "${ROOT}" ]; then
+        archive_petoispace_firmware
+    fi
+    cp -f "${src}" "${dir}/${dated_base}"
+    echo "Firmware copy: ${dir}/${dated_base}"
+}
+
+archive_petoispace_firmware() {
+    local hist_dir="${PETOI_TUYA_FW_HIST_DIR}" existing
+    mkdir -p "${hist_dir}"
     for existing in "${PETOI_TUYA_FW_DIR}"/your_chat_bot_QIO_*.bin; do
         if [ ! -f "${existing}" ]; then
             continue
@@ -135,9 +125,6 @@ publish_firmware_to_petoispace() {
         mv -f "${existing}" "${hist_dir}/$(basename "${existing}")"
         echo "Moved previous firmware to ${hist_dir}/$(basename "${existing}")"
     done
-
-    cp -f "${src}" "${dest}"
-    echo "Published firmware: ${dest}"
 }
 
 echo "Build in ${APP_DIR}"
@@ -149,14 +136,26 @@ DIGEST_BEFORE="$(firmware_bin_digest "${BIN_BEFORE}")"
 BIN_AFTER="$(find_firmware_bin)"
 DIGEST_AFTER="$(firmware_bin_digest "${BIN_AFTER}")"
 
-if [ -n "${DIGEST_BEFORE}" ] && [ "${DIGEST_BEFORE}" = "${DIGEST_AFTER}" ]; then
-    echo "Firmware unchanged, skip copying and flashing"
-    builtin exit 0
+if [ -z "${DIGEST_AFTER}" ]; then
+    echo "No QIO firmware found under ${APP_DIR}/.build/bin or dist" >&2
+    builtin exit 1
 fi
 
-FIRMWARE_STAMP="$(date +%Y%m%d_%H%M)"
-copy_firmware_bin "${FIRMWARE_STAMP}"
-publish_firmware_to_petoispace "${BIN_AFTER}" "${FIRMWARE_STAMP}"
+BASE="${BIN_AFTER##*/}"
+DATED_BASE="$(dated_qio_bin_name "${BASE}" "$(date +%Y%m%d_%H%M)")"
+copy_firmware_bin "${BIN_AFTER}" "${ROOT}" "${DATED_BASE}" "${DIGEST_AFTER}"
+if [ ! -d "${PETOI_TUYA_FW_DIR}" ]; then
+    echo "PetoiSpace Tuya firmware dir not mounted, skip publish: ${PETOI_TUYA_FW_DIR}" >&2
+elif [[ "${BASE}" == your_chat_bot_QIO_*.bin ]]; then
+    copy_firmware_bin "${BIN_AFTER}" "${PETOI_TUYA_FW_DIR}" "${DATED_BASE}" "${DIGEST_AFTER}"
+else
+    echo "Skip PetoiSpace publish (unexpected bin name): ${BASE}" >&2
+fi
+
+if [ "${DIGEST_BEFORE}" = "${DIGEST_AFTER}" ]; then
+    echo "Firmware unchanged, skip flashing"
+    builtin exit 0
+fi
 
 # Detect the serial port only when there is new firmware to flash.
 # PORT can be supplied explicitly, e.g. PORT=/dev/ttyACM1 ./build_and_flash.sh.
